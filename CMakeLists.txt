@@ -14,11 +14,11 @@ FetchContent_MakeAvailable(googletest)
 
 enable_testing()
 
-add_executable(fd_guard_test tests/fd_guard_test.cpp)
-target_link_libraries(fd_guard_test PRIVATE GTest::gtest_main)
+add_executable(kv_entry_test tests/kv_entry_test.cpp)
+target_link_libraries(kv_entry_test PRIVATE GTest::gtest_main)
 
 include(GoogleTest)
-gtest_discover_tests(fd_guard_test)
+gtest_discover_tests(kv_entry_test)
 # add_executable(main main.cpp parse_set_command.cpp)
 # set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
 
