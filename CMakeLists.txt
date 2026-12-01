@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+
 include(FetchContent)
 FetchContent_Declare(
     googletest
@@ -14,11 +15,12 @@ FetchContent_MakeAvailable(googletest)
 
 enable_testing()
 
-add_executable(kv_entry_test tests/kv_entry_test.cpp)
-target_link_libraries(kv_entry_test PRIVATE GTest::gtest_main)
+find_package(Threads REQUIRED)
+add_executable(thread_sync_test tests/thread_sync_test.cpp)
+target_link_libraries(thread_sync_test PRIVATE GTest::gtest_main Threads::Threads)
 
 include(GoogleTest)
-gtest_discover_tests(kv_entry_test)
+gtest_discover_tests(thread_sync_test)
 # add_executable(main main.cpp parse_set_command.cpp)
 # set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
 
