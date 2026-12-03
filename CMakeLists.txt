@@ -16,11 +16,11 @@ FetchContent_MakeAvailable(googletest)
 enable_testing()
 
 find_package(Threads REQUIRED)
-add_executable(blocking_queue_test tests/blocking_queue_test.cpp)
-target_link_libraries(blocking_queue_test PRIVATE GTest::gtest_main Threads::Threads)
+add_executable(lru_cache_test tests/lru_cache_test.cpp)
+target_link_libraries(lru_cache_test PRIVATE GTest::gtest_main Threads::Threads)
 
 include(GoogleTest)
-gtest_discover_tests(blocking_queue_test)
+gtest_discover_tests(lru_cache_test)
 # add_executable(main main.cpp parse_set_command.cpp)
 # set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
 
