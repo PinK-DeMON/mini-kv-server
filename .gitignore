@@ -3,3 +3,4 @@ build/
 *.so
 *.a
 .vscode/
+*.csv
