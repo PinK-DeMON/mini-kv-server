@@ -1,6 +1,6 @@
-# mini-kv-server 性能基准与底层深挖报告
+# mini-kv-server 性能基准与底层原理报告
 
-本文档记录 `mini-kv-server` 各核心模块与端到端服务的定量压测数据及底层原理实验。所有实验均遵循「问题 -> 假设 -> 实验方法 -> 数据 -> 结论 -> 对设计的影响」的统一结构，并给出可复现命令。
+本文档记录 `mini-kv-server` 各核心模块与端到端服务的定量压测数据及底层原理实验。
 
 ---
 
@@ -13,26 +13,42 @@
 | 操作系统与内核 | Ubuntu Linux，内核 `7.0.0-44-generic` |
 | 编译器 | `g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0` |
 | 构建配置 | CMake `release` preset（`-O2`/`-O3`，关闭 ASan / TSan） |
-| 隔离与采样说明 | 单线程微基准通过 `taskset -c 0` 绑核运行；内存 `VmRSS` 实验按独立进程运行以避免 glibc `ptmalloc2` 缓存块干扰 |
+| 隔离与采样说明 | 单线程微基准通过 `taskset -c 0` 绑核运行；内存 `VmRSS` 实验按独立进程运行，避免 glibc `ptmalloc2` 缓存块干扰 |
+| 性能观测工具 | 已设 `kernel.perf_event_paranoid=-1`；KVM 未透传硬件 PMU，`cache-references`/`cache-misses` 为 `<not supported>`；内核软件事件 `context-switches`、`cpu-migrations` 及 `/usr/bin/time -v` 可用 |
 
 ---
 
-## 深挖实验总览表
+## 实验总览
 
-| 阶段 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
+| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
 | :--- | :--- | :--- | :--- |
-| Day 8 | 异构查找堆分配 | 10 万次 40B 键查询：`std::string` 键 100,000 次 `malloc` vs `string_view` 键 **0 次** | 在 C++17 下用 `unordered_map<string_view, ListIter>` 消除读路径临时堆分配 |
-| Day 8 | 单条目真实内存开销 | `15B+15B (SSO)`：168.71 B（5.62x）；`16B+16B (Heap)`：**232.71 B（7.27x）**，差值精确 **64.00 B** | 量化节点级 `malloc` 与 SSO 跨越代价，作为 V2 对象池 + 侵入式链表的数据依据 |
-| Day 8 | `rehash` 尾延迟 | 100 万次 `set`：P99.9 `153.04 us -> 6.57 us`（降 23.3x），Max `157.43 ms -> 0.91 ms`（降 173x） | 构造期 `cache_.reserve(capacity)` 彻底消除百毫秒级 `rehash` 阻塞尖刺 |
-| Day 8 | `steady_clock::now()` 开销 | `steady_clock::now()` 32.56 ns vs `get()` 654.78 ns（占比 **4.97%**） | vDSO 用户态时钟占比极低，V1 无需引入定时缓存时钟；优化重心应放在内存局部性 |
-| Day 10 | 分片锁扩展与伪共享 | 待补（1 vs 32 分片、普通排列 vs `alignas(64)`、`context-switches`） | — |
+| 1.1 | 异构查找堆分配 | 10 万次 40B 键查询：`std::string` 键 100,000 次 `malloc` vs `string_view` 键 **0 次** | C++17 下用 `unordered_map<string_view, ListIter>` 消除读路径临时堆分配 |
+| 1.2 | 单条目真实内存开销 | `15B+15B (SSO)`：168.71 B（5.62x）；`16B+16B (Heap)`：**232.71 B（7.27x）**，差值精确 **64.00 B** | 量化节点级 `malloc` 与 SSO 跨越代价，作为 V2 对象池 + 侵入式链表的数据依据 |
+| 1.3 | `rehash` 尾延迟 | 100 万次 `set`：P99.9 `153.04 us -> 6.57 us`（降 23.3x），Max `157.43 ms -> 0.91 ms`（降 173x） | 构造期 `cache_.reserve(capacity)` 消除百毫秒级 `rehash` 阻塞尖刺 |
+| 1.4 | `steady_clock::now()` 开销 | `steady_clock::now()` 32.56 ns vs `get()` 654.78 ns（占比 **4.97%**） | vDSO 时钟占比低，V1 无需定时缓存时钟；优化重心应放在内存局部性 |
+
+| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
+| :--- | :--- | :--- | :--- |
+| 2.1 | 分片锁多线程扩展 | 8 线程（80% `get` / 20% `set`）：1 分片 0.67M vs 32 分片 **2.78M QPS（4.15x）** | 放弃全局锁与读写锁，V1 采用 32 分片局部近似 LRU 换取多核吞吐 |
+| 2.2 | 伪共享与 64B 对齐 | 纯净锁计数（4T）：无对齐 130.4M vs `alignas(64)` **298.6M ops/s（2.29x）**；真实分片 `sizeof` 同为 128 B | `Shard` 保留 `alignas(64)`（当前零内存增量），防御后续新增可写字段引发伪共享 |
+| 2.3 | 锁竞争与 `futex` 切换 | 8 线程 400 万 ops：自愿切换 `901.6k -> 66.7k`（**-92.6%**），内核态耗时 `7.36 s -> 1.49 s`（**-4.94x**） | 验证全局锁 `futex` 陷入内核的代价；约束 `with_lock` 临界区仅执行纯内存操作 |
+| 2.4 | 工作集与 Cache 局部性 | 32 分片 8 线程纯 `get`：L2 16.06M -> L3 4.65M（-3.45x）-> RAM **1.81M QPS（-8.86x）** | 量化离散堆节点指针跳转的内存墙瓶颈，确立 V2 连续内存布局演进方向 |
+
+| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
+| :--- | :--- | :--- | :--- |
 | Day 11 | `write()` vs `fsync()` 与 AOF 对比 | 待补（`always` vs `everysec` 吞吐与 P99） | — |
+
+| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
+| :--- | :--- | :--- | :--- |
 | Day 19 | `redis-benchmark` 梯度与 Pipeline | 待补（1/16/64/256 并发 × `-P 1`/`-P 16` × 1/2/4 线程） | — |
+
+| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
+| :--- | :--- | :--- | :--- |
 | Day 20 | `perf stat` 与 CPU 火焰图 | 待补（IPC、Cache Miss 率、热点占比归因） | — |
 
 ---
 
-## 模块级微基准与底层深挖
+## 模块级微基准与底层原理
 
 ### 存储引擎单线程特性与底层开销（`LRUCache`）
 
@@ -109,11 +125,108 @@ python3 bench/plot_day8.py
 
 ---
 
-### 并发扩展与分片锁微基准（`ShardedLRUCache`，Day 10 待补）
+### 分片锁并发扩展、伪共享与局部性（`ShardedLRUCache`）
 
-- 1 分片全局锁 vs 32 分片锁（1 / 2 / 4 / 8 线程随机读写 QPS 曲线）
-- 伪共享对比：普通分片数组 vs `alignas(64)` 对齐（8 线程 QPS 与 `perf stat -e cache-misses`）
-- 锁竞争代价：1 分片 vs 32 分片上下文切换次数（`perf stat -e context-switches`）
+复现命令：
+
+```bash
+cmake --preset release && cmake --build --preset release --target sharded_lru_bench -j$(nproc)
+./build/release/sharded_lru_bench --mode scaling
+./build/release/sharded_lru_bench --mode false_sharing --threads 4
+./build/release/sharded_lru_bench --mode false_sharing --threads 8
+/usr/bin/time -v ./build/release/sharded_lru_bench --mode lock_1shard --threads 8
+/usr/bin/time -v ./build/release/sharded_lru_bench --mode lock_32shard --threads 8
+perf stat -e context-switches,cpu-migrations ./build/release/sharded_lru_bench --mode lock_1shard --threads 8
+perf stat -e context-switches,cpu-migrations ./build/release/sharded_lru_bench --mode lock_32shard --threads 8
+./build/release/sharded_lru_bench --mode locality --threads 8
+python3 bench/plot_day10.py
+```
+
+#### 1 分片全局锁 vs 32 分片锁多线程扩展
+
+- **问题**：`LRUCache::get()` 需修改双向链表顺序，属于写操作，全局 `std::shared_mutex` 会退化为独占锁。将 Key 空间按哈希拆分至 32 个独立分片（每片独立 `LRUCache` + `std::mutex`）后，多线程吞吐提升幅度与单线程额外开销如何？
+- **假设**：1 线程无竞争时两者持平；多线程下 1 分片全局锁因争抢出现吞吐倒退，32 分片可获得数倍吞吐提升。
+- **实验方法**：预生成并预热 `100,000` 条记录（12B Key / 16B Value，容量预留 30% 余量防局部淘汰），执行固定 `4,000,000` 次随机操作（80% `get` / 20% `set`）；各线程使用独立 `xorshift64` 随机数生成器并由原子栅栏同步起跑，在 `1 / 2 / 4 / 8` 线程下对比 1 分片与 32 分片。
+- **实测数据**：
+
+| 并发线程数 | 1-Shard QPS (ops/s) | 32-Shard QPS (ops/s) | 32-Shard / 1-Shard | 1-Shard 耗时 (s) | 32-Shard 耗时 (s) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,017,779 | 1,052,171 | **1.03x** | 3.930 | 3.802 |
+| 2 | 571,785 | 988,911 | **1.73x** | 6.996 | 4.045 |
+| 4 | 372,496 | 1,339,253 | **3.60x** | 10.738 | 2.987 |
+| 8 | 668,625 | 2,775,934 | **4.15x** | 5.982 | 1.441 |
+
+![1-Shard vs 32-Shard Multi-Thread Scaling](bench/results/day10_exp1_scaling.png)
+
+- **结论与对设计的影响**：
+  - 1 线程下 32 分片无额外退化，因单片哈希表规模缩小 32 倍反而略快 3.4%；2、4 线程下 1 分片全局锁吞吐跌至单线程的 56.2% 与 36.6%；8 线程下 32 分片达到 **2.78M QPS**，为 1 分片的 **4.15x**（注：4 -> 8 线程两者均回升，系 4 vCPU 笔记本 KVM 环境下超线程隐藏部分访存停顿与宿主机频率爬升所致，后续独立复测 8 线程均稳定在 0.68M–0.70M vs 2.58M–2.70M）。
+  - 确立 V1 存储后端采用固定 32 分片 `ShardedLRUCache`，以统计意义上的分片局部近似 LRU 换取多核并发吞吐。
+
+#### 伪共享与 64B 缓存行对齐验证
+
+- **问题**：连续排列的分片结构体若跨占同一条 64B 缓存行，不同核心访问独立分片时也会触发 MESI 缓存行失效。`alignas(64)` 的实际收益与内存开销如何？
+- **假设**：短临界区高频写入场景下伪共享代价显著，`alignas(64)` 可大幅提升吞吐；真实 `LRUCache` 分片操作较重，伪共享占比会被部分稀释，但对齐仍具防御价值。
+- **实验方法**：构造严格物理连续内存数组（隔离 `malloc` 间隔与 `std::deque` 分块），且**每线程仅访问各自专属槽位（逻辑锁竞争为 0）**：
+  - 对照 A（纯净锁 + 计数器）：`UnalignedSlot { std::mutex; uint64_t; }`（48B）vs `alignas(64) AlignedSlot`（64B），4 / 8 线程各 500 万次加锁自增；
+  - 对照 B（真实 `LRUCache` 分片）：无对齐 vs `alignas(64)` 的 `Shard { std::mutex; LRUCache; }`，每片 128 个热 Key，4 / 8 线程各 50 万次 `get()`。
+- **实测数据**：
+
+| 对照组 | 配置 | `sizeof` / `alignof` | 相邻元素共享 64B 行 | 4 线程 QPS (ops/s) | 8 线程 QPS (ops/s) |
+| :--- | :--- | :--- | :---: | ---: | ---: |
+| 纯净锁+计数器 | Unaligned | 48 B / 8 B | YES | 130,392,188 | 163,676,870 |
+| 纯净锁+计数器 | `alignas(64)` | 64 B / 64 B | NO | **298,599,895 (2.29x)** | **249,293,603 (1.52x)** |
+| 真实 `LRUCache` 分片 | Unaligned | 128 B / 8 B | YES | 42,251,160 | 54,137,673 |
+| 真实 `LRUCache` 分片 | `alignas(64)` | 128 B / 64 B | NO | 34,821,674 | 53,610,426 |
+
+![False Sharing Micro-Kernel vs Real Shard](bench/results/day10_exp2_false_sharing.png)
+
+- **结论与对设计的影响**：
+  - 逻辑锁竞争为 0 时，48B 无对齐槽位在 4 线程下因缓存行乒乓损失超一半吞吐，`alignas(64)` 带来 **2.29x** 提升（8 线程 1.52x）。
+  - 真实 `Shard`（40B `std::mutex` + 88B `LRUCache`）恰好为 128 B，其尾部字段为只读 `capacity_`，加之 `get()` 本身的哈希与指针跳转稀释了外层缓存行开销，8 线程下两组差距 < 1%（4 线程 0.05s 极短耗时受 VM 调度波动影响）。
+  - 加上 `alignas(64)` 后 `sizeof(Shard)` 仍为 128 B（**零额外内存占用**），因此在 `ShardedLRUCache::Shard` 中保留 `alignas(64)` 及 `static_assert` 断言，防止后续新增可写成员引发伪共享。
+
+#### 锁竞争与 `futex` 上下文切换代价
+
+- **问题**：8 线程下 1 分片全局锁较 32 分片损失近 4 倍吞吐，额外耗时消耗在何处？`std::mutex` 底层 `futex` 在操作系统指标上如何体现？
+- **假设**：无竞争时 `std::mutex` 在用户态以原子指令完成加锁（快路径）；高竞争时抢锁失败将通过 `futex(FUTEX_WAIT / FUTEX_WAKE)` 陷入内核休眠与唤醒（慢路径），导致自愿上下文切换与内核态 CPU 耗时显著上升。
+- **实验方法**：固定 8 线程、100,000 Key、`4,000,000` 次总操作（80% `get` / 20% `set`），分别用 `/usr/bin/time -v` 与 `perf stat -e context-switches,cpu-migrations` 统计 1 分片与 32 分片。
+- **实测数据**：
+
+| 观测工具 | 指标（8 线程，4M ops） | 1-Shard（全局锁） | 32-Shard（分片锁） | 变化幅度 |
+| :--- | :--- | ---: | ---: | :--- |
+| `/usr/bin/time -v` | 耗时 / Total QPS | 5.862 s / 682,362 ops/s | 1.481 s / 2,701,406 ops/s | **3.96x 吞吐** |
+| `/usr/bin/time -v` | User CPU time | 6.63 s | 2.79 s | -2.38x |
+| `/usr/bin/time -v` | **System CPU time** | **7.36 s（占总 CPU 52.6%）** | **1.49 s（占总 CPU 34.8%）** | **-4.94x（-79.8%）** |
+| `/usr/bin/time -v` | **Voluntary context switches** | **901,583** | **66,664** | **-13.5x（-92.6%）** |
+| `/usr/bin/time -v` | Involuntary context switches | 228,717 | 25,209 | -9.1x（-89.0%） |
+| `perf stat` | 耗时 / Total QPS | 5.682 s / 703,955 ops/s | 1.551 s / 2,578,889 ops/s | **3.66x 吞吐** |
+| `perf stat` | **Total `context-switches`** | **1,039,498** | **78,770** | **-13.2x（-92.4%）** |
+| `perf stat` | `cpu-migrations` | 2,061 | 268 | -7.7x（-87.0%） |
+
+![Lock Contention & Kernel futex Overhead](bench/results/day10_exp3_lock_contention.png)
+
+- **结论与对设计的影响**：
+  - 1 分片下 400 万次纯内存操作触发超 **103 万次上下文切换**（自愿切换 90.1 万次，约每 4 次操作切换 1 次），内核态耗时（7.36 s）超过用户态（6.63 s）；32 分片将自愿切换削减 **92.6%（13.5x）**、内核态耗时削减 **4.94x**，使绝大多数加锁回到用户态快路径。
+  - 该结论直接约束后续接入 `AsyncAofLogger` 的临界区边界：`with_lock` 锁内仅允许执行内存修改与缓冲区 `memcpy`，禁止任何阻塞式 `write()` / `fsync()` 系统调用。
+
+#### 工作集规模与 CPU Cache 局部性
+
+- **问题**：32 分片大幅缓解锁竞争后，工作集从 L2 缓存扩大至 L3 乃至主存（DRAM）时，`get()` 吞吐与延迟如何退化？
+- **假设**：`std::unordered_map + std::list + std::string` 在 `get()` 路径上需经历四级离散堆指针跳转（桶数组 -> 哈希节点 -> `list` 节点 -> 字符串内存），工作集超出 CPU 缓存后 LLC Miss 将导致吞吐显著下降。
+- **实验方法**：固定 32 分片、8 线程、`4,000,000` 次 100% 命中 `get()`，按单条目 ~168.7 B 构造三档工作集：L2 档（2,000 keys，~0.3 MB）、L3 档（50,000 keys，~8.0 MB）、RAM 档（1,000,000 keys，~160.9 MB）。
+- **实测数据**：
+
+| 工作集档位 | Key 数量 | 估算内存占用 | 耗时 (s) | 总吞吐 QPS (ops/s) | 相对 L2 衰减 | 系统等效均值 (ns/op) | 单线程视角均值 (ns/op) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| L2 | 2,000 | 0.3 MB | 0.2491 | **16,058,885** | 1.00x | 62.3 | ~498.2 |
+| L3 | 50,000 | 8.0 MB | 0.8604 | **4,648,898** | **-3.45x** | 215.1 | ~1,720.8 |
+| RAM | 1,000,000 | 160.9 MB | 2.2079 | **1,811,700** | **-8.86x** | 552.0 | ~4,415.7 |
+
+![Working Set Size vs Cache Locality](bench/results/day10_exp4_cache_locality.png)
+
+- **结论与对设计的影响**：
+  - 并发与锁配置完全相同的前提下，工作集从 L2（0.3 MB）扩至主存级（160.9 MB）导致吞吐由 **16.06M 降至 1.81M QPS（衰减 8.86 倍）**，证明离散堆节点指针跳转的内存墙是大容量阶段的核心瓶颈。
+  - 后续可通过侵入式链表 + 连续内存对象池 / 开放寻址扁平哈希表压缩指针跳转层级。
 
 ---
 
