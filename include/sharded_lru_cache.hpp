@@ -129,6 +129,8 @@ private:
         LRUCache cache;
         explicit Shard(std::size_t capacity) : cache(capacity) {}
     };
+    static_assert(alignof(Shard) == 64, "Shard must be 64-byte cache-line aligned");
+    static_assert(sizeof(Shard) % 64 == 0, "Shard size must be a multiple of 64 bytes");
     std::vector<std::unique_ptr<Shard>> shards_;
 
     constexpr bool is_power_of_two(std::size_t n) noexcept {
