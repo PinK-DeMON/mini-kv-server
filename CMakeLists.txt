@@ -16,13 +16,13 @@ FetchContent_MakeAvailable(googletest)
 enable_testing()
 
 find_package(Threads REQUIRED)
-# add_executable(lru_cache_test tests/lru_cache_test.cpp)
-add_executable(lru_deep_dive_bench bench/lru_deep_dive_bench.cpp)
-target_include_directories(lru_deep_dive_bench PRIVATE ${CMAKE_SOURCE_DIR}/include)
-#target_link_libraries(lru_cache_test PRIVATE GTest::gtest_main Threads::Threads)
+add_executable(sharded_lru_bench bench/sharded_lru_bench.cpp)
+target_include_directories(sharded_lru_bench PRIVATE include)
+target_link_libraries(sharded_lru_bench PRIVATE Threads::Threads)
+#target_link_libraries(sharded_lru_cache_test PRIVATE GTest::gtest_main Threads::Threads)
 
 #include(GoogleTest)
-#gtest_discover_tests(lru_cache_test)
+#gtest_discover_tests(sharded_lru_cache_test)
 # add_executable(main main.cpp parse_set_command.cpp)
 # set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
 
