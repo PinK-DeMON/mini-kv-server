@@ -68,7 +68,7 @@ def plot_exp1_scaling() -> None:
 
     fig.suptitle("Exp 1: ShardedLRUCache Multi-Thread Scaling", fontsize=12.5, fontweight="bold")
     fig.tight_layout()
-    fig.savefig(OUT_DIR / "day10_exp1_scaling.png", bbox_inches="tight")
+    fig.savefig(OUT_DIR / "scaling.png", bbox_inches="tight")
     plt.close(fig)
 
 
@@ -125,7 +125,7 @@ def plot_exp2_false_sharing() -> None:
 
     fig.suptitle("Exp 2: False Sharing Effect (Micro-Kernel vs Real Shard Layout)", fontsize=12.5, fontweight="bold")
     fig.tight_layout()
-    fig.savefig(OUT_DIR / "day10_exp2_false_sharing.png", bbox_inches="tight")
+    fig.savefig(OUT_DIR / "false_sharing.png", bbox_inches="tight")
     plt.close(fig)
 
 
@@ -183,7 +183,7 @@ def plot_exp3_lock_contention() -> None:
 
     fig.suptitle("Exp 3: Lock Contention & Kernel futex Overhead (8 Threads, 4M Ops)", fontsize=12.5, fontweight="bold")
     fig.tight_layout()
-    fig.savefig(OUT_DIR / "day10_exp3_lock_contention.png", bbox_inches="tight")
+    fig.savefig(OUT_DIR / "lock_contention.png", bbox_inches="tight")
     plt.close(fig)
 
 
@@ -227,7 +227,7 @@ def plot_exp4_cache_locality() -> None:
     plt.title("Exp 4: Working Set Size vs Cache Locality (32-Shard, 8 Threads, 100% GET)",
               fontsize=11.5, fontweight="bold", pad=12)
     fig.tight_layout()
-    fig.savefig(OUT_DIR / "day10_exp4_cache_locality.png", bbox_inches="tight")
+    fig.savefig(OUT_DIR / "cache_locality.png", bbox_inches="tight")
     plt.close(fig)
 
 
@@ -236,9 +236,7 @@ def main() -> None:
     plot_exp2_false_sharing()
     plot_exp3_lock_contention()
     plot_exp4_cache_locality()
-    print(f"Generated 4 charts in {OUT_DIR.resolve()}:")
-    for p in sorted(OUT_DIR.glob("day10_*.png")):
-        print(f"  - {p}")
+    print(f"Generated 4 charts in {OUT_DIR.resolve()}")
 
 
 if __name__ == "__main__":
