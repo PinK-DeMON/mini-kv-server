@@ -6,45 +6,48 @@
 
 ## 测试环境与构建配置
 
-| 项目 | 参数 |
-| :--- | :--- |
-| CPU | AMD Ryzen 7 H 255（x86_64，Little Endian，4 vCPU，~3.79 GHz，单核 Cache 1024 KB） |
-| 虚拟化环境 | KVM 全虚拟化（Linux 虚拟机） |
-| 操作系统与内核 | Ubuntu Linux，内核 `7.0.0-44-generic` |
-| 编译器 | `g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0` |
-| 构建配置 | CMake `release` preset（`-O2`/`-O3`，关闭 ASan / TSan） |
+| 项目           | 参数                                                         |
+| :------------- | :----------------------------------------------------------- |
+| CPU            | AMD Ryzen 7 H 255（x86_64，Little Endian，4 vCPU，~3.79 GHz，单核 Cache 1024 KB） |
+| 虚拟化环境     | KVM 全虚拟化（Linux 虚拟机）                                 |
+| 操作系统与内核 | Ubuntu Linux，内核 `7.0.0-44-generic`                        |
+| 编译器         | `g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0`                       |
+| 构建配置       | CMake `release` preset（`-O2`/`-O3`，关闭 ASan / TSan）      |
 | 隔离与采样说明 | 单线程微基准通过 `taskset -c 0` 绑核运行；内存 `VmRSS` 实验按独立进程运行，避免 glibc `ptmalloc2` 缓存块干扰 |
-| 性能观测工具 | 已设 `kernel.perf_event_paranoid=-1`；KVM 未透传硬件 PMU，`cache-references`/`cache-misses` 为 `<not supported>`；内核软件事件 `context-switches`、`cpu-migrations` 及 `/usr/bin/time -v` 可用 |
+| 性能观测工具   | 已设 `kernel.perf_event_paranoid=-1`；KVM 未透传硬件 PMU，`cache-references`/`cache-misses` 为 `<not supported>`；内核软件事件 `context-switches`、`cpu-migrations` 及 `/usr/bin/time -v` 可用 |
+| 持久化存储说明 | AOF 磁盘实验运行于真实磁盘文件系统（`build/` 目录），规避 `/tmp` 挂载 `tmpfs` 内存盘导致 `fsync()` 走 `noop_fsync`（实测仅 `0.33 us`）的失真；底层仍为 KVM 虚拟磁盘，延迟受宿主机刷盘策略影响 |
 
 ---
 
 ## 实验总览
 
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
-| 1.1 | 异构查找堆分配 | 10 万次 40B 键查询：`std::string` 键 100,000 次 `malloc` vs `string_view` 键 **0 次** | C++17 下用 `unordered_map<string_view, ListIter>` 消除读路径临时堆分配 |
-| 1.2 | 单条目真实内存开销 | `15B+15B (SSO)`：168.71 B（5.62x）；`16B+16B (Heap)`：**232.71 B（7.27x）**，差值精确 **64.00 B** | 量化节点级 `malloc` 与 SSO 跨越代价，作为 V2 对象池 + 侵入式链表的数据依据 |
-| 1.3 | `rehash` 尾延迟 | 100 万次 `set`：P99.9 `153.04 us -> 6.57 us`（降 23.3x），Max `157.43 ms -> 0.91 ms`（降 173x） | 构造期 `cache_.reserve(capacity)` 消除百毫秒级 `rehash` 阻塞尖刺 |
-| 1.4 | `steady_clock::now()` 开销 | `steady_clock::now()` 32.56 ns vs `get()` 654.78 ns（占比 **4.97%**） | vDSO 时钟占比低，V1 无需定时缓存时钟；优化重心应放在内存局部性 |
+| 编号 | 实验主题                   | 核心实测数据                                                 | 关键结论与对设计的影响                                       |
+| :--- | :------------------------- | :----------------------------------------------------------- | :----------------------------------------------------------- |
+| 1.1  | 异构查找堆分配             | 10 万次 40B 键查询：`std::string` 键 100,000 次 `malloc` vs `string_view` 键 **0 次** | C++17 下用 `unordered_map<string_view, ListIter>` 消除读路径临时堆分配 |
+| 1.2  | 单条目真实内存开销         | `15B+15B (SSO)`：168.71 B（5.62x）；`16B+16B (Heap)`：**232.71 B（7.27x）**，差值精确 **64.00 B** | 量化节点级 `malloc` 与 SSO 跨越代价，作为 V2 对象池 + 侵入式链表的数据依据 |
+| 1.3  | `rehash` 尾延迟            | 100 万次 `set`：P99.9 `153.04 us -> 6.57 us`（降 23.3x），Max `157.43 ms -> 0.91 ms`（降 173x） | 构造期 `cache_.reserve(capacity)` 消除百毫秒级 `rehash` 阻塞尖刺 |
+| 1.4  | `steady_clock::now()` 开销 | `steady_clock::now()` 32.56 ns vs `get()` 654.78 ns（占比 **4.97%**） | vDSO 时钟占比低，V1 无需定时缓存时钟；优化重心应放在内存局部性 |
 
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
-| 2.1 | 分片锁多线程扩展 | 8 线程（80% `get` / 20% `set`）：1 分片 0.67M vs 32 分片 **2.78M QPS（4.15x）** | 放弃全局锁与读写锁，V1 采用 32 分片局部近似 LRU 换取多核吞吐 |
-| 2.2 | 伪共享与 64B 对齐 | 纯净锁计数（4T）：无对齐 130.4M vs `alignas(64)` **298.6M ops/s（2.29x）**；真实分片 `sizeof` 同为 128 B | `Shard` 保留 `alignas(64)`（当前零内存增量），防御后续新增可写字段引发伪共享 |
-| 2.3 | 锁竞争与 `futex` 切换 | 8 线程 400 万 ops：自愿切换 `901.6k -> 66.7k`（**-92.6%**），内核态耗时 `7.36 s -> 1.49 s`（**-4.94x**） | 验证全局锁 `futex` 陷入内核的代价；约束 `with_lock` 临界区仅执行纯内存操作 |
-| 2.4 | 工作集与 Cache 局部性 | 32 分片 8 线程纯 `get`：L2 16.06M -> L3 4.65M（-3.45x）-> RAM **1.81M QPS（-8.86x）** | 量化离散堆节点指针跳转的内存墙瓶颈，确立 V2 连续内存布局演进方向 |
+| 编号 | 实验主题              | 核心实测数据                                                 | 关键结论与对设计的影响                                       |
+| :--- | :-------------------- | :----------------------------------------------------------- | :----------------------------------------------------------- |
+| 2.1  | 分片锁多线程扩展      | 8 线程（80% `get` / 20% `set`）：1 分片 0.67M vs 32 分片 **2.78M QPS（4.15x）** | 放弃全局锁与读写锁，V1 采用 32 分片局部近似 LRU 换取多核吞吐 |
+| 2.2  | 伪共享与 64B 对齐     | 纯净锁计数（4T）：无对齐 130.4M vs `alignas(64)` **298.6M ops/s（2.29x）**；真实分片 `sizeof` 同为 128 B | `Shard` 保留 `alignas(64)`（当前零内存增量），防御后续新增可写字段引发伪共享 |
+| 2.3  | 锁竞争与 `futex` 切换 | 8 线程 400 万 ops：自愿切换 `901.6k -> 66.7k`（**-92.6%**），内核态耗时 `7.36 s -> 1.49 s`（**-4.94x**） | 验证全局锁 `futex` 陷入内核的代价；约束 `with_lock` 临界区仅执行纯内存操作 |
+| 2.4  | 工作集与 Cache 局部性 | 32 分片 8 线程纯 `get`：L2 16.06M -> L3 4.65M（-3.45x）-> RAM **1.81M QPS（-8.86x）** | 量化离散堆节点指针跳转的内存墙瓶颈，确立 V2 连续内存布局演进方向 |
 
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
-| Day 11 | `write()` vs `fsync()` 与 AOF 对比 | 待补（`always` vs `everysec` 吞吐与 P99） | — |
+| 编号 | 实验主题                        | 核心实测数据                                                 | 关键结论与对设计的影响                                       |
+| :--- | :------------------------------ | :----------------------------------------------------------- | :----------------------------------------------------------- |
+| 3.1  | 同步 vs 异步双缓冲 AOF          | `kAlways` 202 ops/s（P99 `7.65 ms`）vs `kEverySec` **7.52M ops/s（P99 `0.08 us`）** | 双缓冲将毫秒级磁盘刷盘剥离出前台热路径，吞吐提升 **3.72 万倍** |
+| 3.2  | `write()` vs `fsync()` 本质开销 | 4 KB `write()` 均值 `10.45 us`（P50 `7.86 us`）vs `fsync()` 均值 **`5.52 ms`（528x）** | 量化 Page Cache 写入与物理落盘的近 3 个数量级鸿沟，明确 `kill -9` 与断电丢失边界 |
+| 3.3  | AOF 批量阈值曲线                | 阈值 `4 KB -> 64 KB -> 1 MB`：P99 `0.61 us -> 0.08 us -> 0.10 us`，P99.9 `6.73 -> 1.64 us` | 选定 **64 KB** 为默认交换阈值，兼顾低尾延迟、系统调用摊薄与崩溃丢失上限 |
 
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
-| Day 19 | `redis-benchmark` 梯度与 Pipeline | 待补（1/16/64/256 并发 × `-P 1`/`-P 16` × 1/2/4 线程） | — |
+| 编号   | 实验主题                          | 核心实测数据                                           | 关键结论与对设计的影响 |
+| :----- | :-------------------------------- | :----------------------------------------------------- | :--------------------- |
+| Day 19 | `redis-benchmark` 梯度与 Pipeline | 待补（1/16/64/256 并发 × `-P 1`/`-P 16` × 1/2/4 线程） | —                      |
 
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
-| Day 20 | `perf stat` 与 CPU 火焰图 | 待补（IPC、Cache Miss 率、热点占比归因） | — |
+| 编号   | 实验主题                  | 核心实测数据                             | 关键结论与对设计的影响 |
+| :----- | :------------------------ | :--------------------------------------- | :--------------------- |
+| Day 20 | `perf stat` 与 CPU 火焰图 | 待补（IPC、Cache Miss 率、热点占比归因） | —                      |
 
 ---
 
@@ -56,11 +59,11 @@
 
 ```bash
 cmake --preset release && cmake --build --preset release --target lru_deep_dive_bench -j$(nproc)
-taskset -c 0 ./build/release/lru_deep_dive_bench core
-taskset -c 0 ./build/release/lru_deep_dive_bench mem15
-taskset -c 0 ./build/release/lru_deep_dive_bench mem16
-taskset -c 0 ./build/release/lru_deep_dive_bench rehash
-python3 bench/plot_day8.py
+taskset -c 0 ./build/release/lru_bench core
+taskset -c 0 ./build/release/lru_bench mem15
+taskset -c 0 ./build/release/lru_bench mem16
+taskset -c 0 ./build/release/lrue_bench rehash
+python3 bench/lru_bench/plot_day8.py
 ```
 
 #### 异构查找堆分配对比
@@ -80,10 +83,10 @@ python3 bench/plot_day8.py
 - **实验方法**：分两个独立进程分别向 `LRUCache(1'000'000)` 插入 100 万条 `15B+15B` 与 `16B+16B` 记录，读取 `/proc/self/status` 的 `VmRSS` 增量。
 - **实测数据**：
 
-| 载荷规格 | 有效载荷 | `VmRSS` 增量（100 万条） | 单条目真实占用 | 内存放大倍数 |
-| :--- | :---: | :---: | :---: | :---: |
-| `15B key + 15B value`（SSO） | 30 B | 160.89 MB | **168.71 B** | 5.62x |
-| `16B key + 16B value`（Heap） | 32 B | 221.93 MB | **232.71 B** | 7.27x |
+| 载荷规格                      | 有效载荷 | `VmRSS` 增量（100 万条） | 单条目真实占用 | 内存放大倍数 |
+| :---------------------------- | :------: | :----------------------: | :------------: | :----------: |
+| `15B key + 15B value`（SSO）  |   30 B   |        160.89 MB         |  **168.71 B**  |    5.62x     |
+| `16B key + 16B value`（Heap） |   32 B   |        221.93 MB         |  **232.71 B**  |    7.27x     |
 
 - **结论与对设计的影响**：载荷仅多 2 字节（key/value 各多 1 字节）突破 15B SSO 上限后，单条目占用精确暴涨 **`64.00 B`**（2 次 `malloc(17)` 对应 64 位 glibc `ptmalloc2` 最小 chunk `32B × 2`）。7.27 倍的内存放大主要由 `std::list` 节点、`unordered_map` 节点与字符串堆块的多重 `malloc` 及元数据引起，这是 V2 演进为「连续对象池 + 侵入式双向链表」的核心量化依据。
 
@@ -94,18 +97,18 @@ python3 bench/plot_day8.py
 - **实验方法**：预先构造 100 万条 `16B+16B` 键值，逐次以 `steady_clock::now()` 记录无 `reserve` 对照组与有 `reserve(capacity)` 实验组的单次 `set()` 纳秒耗时，统计全分位数及每 1000 次操作的窗口最大延迟。
 - **实测数据**：
 
-| 分位数 | 无 `reserve()` | 有 `reserve(capacity)` | 改善幅度 |
-| :--- | :---: | :---: | :---: |
-| P50 | 471 ns | **300 ns** | 降低 36% |
-| P90 | 1,323 ns | **871 ns** | 降低 34% |
-| P99 | 12.98 us | **1.52 us** | 降低 8.5x |
-| P99.9 | 153.04 us | **6.57 us** | 降低 23.3x |
-| P99.99 | 288.11 us | **216.10 us** | 降低 25% |
-| Max | **157.43 ms** | **0.91 ms** | 降低 **173x** |
+| 分位数 | 无 `reserve()` | 有 `reserve(capacity)` |   改善幅度    |
+| :----- | :------------: | :--------------------: | :-----------: |
+| P50    |     471 ns     |       **300 ns**       |   降低 36%    |
+| P90    |    1,323 ns    |       **871 ns**       |   降低 34%    |
+| P99    |    12.98 us    |      **1.52 us**       |   降低 8.5x   |
+| P99.9  |   153.04 us    |      **6.57 us**       |  降低 23.3x   |
+| P99.99 |   288.11 us    |     **216.10 us**      |   降低 25%    |
+| Max    | **157.43 ms**  |      **0.91 ms**       | 降低 **173x** |
 
-![1M set Rehash Spikes](bench/results/rehash_spikes.png)
+![1M set Rehash Spikes](bench/results/lru_bench/rehash_spikes.png)
 
-![1M set Latency Percentiles](bench/results/rehash_percentiles.png)
+![1M set Latency Percentiles](bench/results/lru_bench/rehash_percentiles.png)
 
 - **结论与对设计的影响**：无 `reserve` 时 `rehash` 引发高达 157.43 ms 的阻塞尖刺；在 `LRUCache` 构造函数中强制执行 `cache_.reserve(capacity)` 后，P99.9 降至 6.57 us，Max 尖刺削平 173 倍。
 
@@ -119,7 +122,7 @@ python3 bench/plot_day8.py
   - `LRUCache::get()` 平均耗时：**654.78 ns**；
   - 时钟调用占比：**4.97%**。
 
-![Memory Overhead and Clock Cost](bench/results/memory_and_clock.png)
+![Memory Overhead and Clock Cost](bench/results/lru_bench/memory_and_clock.png)
 
 - **结论与对设计的影响**：时钟调用仅占 `get()` 耗时的不到 5%，V1 无需引入定时缓存时间戳增加实现复杂度与过期精度误差；同时 654.78 ns 的 `get()` 耗时反映出 10 万条目超出 L2 Cache 后，四级指针跳转（桶数组 -> 哈希节点 -> `list` 节点 -> 字符串堆内存）导致的 Cache Miss 才是核心瓶颈。
 
@@ -139,7 +142,7 @@ cmake --preset release && cmake --build --preset release --target sharded_lru_be
 perf stat -e context-switches,cpu-migrations ./build/release/sharded_lru_bench --mode lock_1shard --threads 8
 perf stat -e context-switches,cpu-migrations ./build/release/sharded_lru_bench --mode lock_32shard --threads 8
 ./build/release/sharded_lru_bench --mode locality --threads 8
-python3 bench/plot_day10.py
+python3 bench/sharded_lru_cache_bench/plot_day10.py
 ```
 
 #### 1 分片全局锁 vs 32 分片锁多线程扩展
@@ -150,13 +153,13 @@ python3 bench/plot_day10.py
 - **实测数据**：
 
 | 并发线程数 | 1-Shard QPS (ops/s) | 32-Shard QPS (ops/s) | 32-Shard / 1-Shard | 1-Shard 耗时 (s) | 32-Shard 耗时 (s) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1,017,779 | 1,052,171 | **1.03x** | 3.930 | 3.802 |
-| 2 | 571,785 | 988,911 | **1.73x** | 6.996 | 4.045 |
-| 4 | 372,496 | 1,339,253 | **3.60x** | 10.738 | 2.987 |
-| 8 | 668,625 | 2,775,934 | **4.15x** | 5.982 | 1.441 |
+| :--------- | ------------------: | -------------------: | -----------------: | ---------------: | ----------------: |
+| 1          |           1,017,779 |            1,052,171 |          **1.03x** |            3.930 |             3.802 |
+| 2          |             571,785 |              988,911 |          **1.73x** |            6.996 |             4.045 |
+| 4          |             372,496 |            1,339,253 |          **3.60x** |           10.738 |             2.987 |
+| 8          |             668,625 |            2,775,934 |          **4.15x** |            5.982 |             1.441 |
 
-![1-Shard vs 32-Shard Multi-Thread Scaling](bench/results/day10_exp1_scaling.png)
+![1-Shard vs 32-Shard Multi-Thread Scaling](bench/results/sharded_lru_cache_bench/scaling.png)
 
 - **结论与对设计的影响**：
   - 1 线程下 32 分片无额外退化，因单片哈希表规模缩小 32 倍反而略快 3.4%；2、4 线程下 1 分片全局锁吞吐跌至单线程的 56.2% 与 36.6%；8 线程下 32 分片达到 **2.78M QPS**，为 1 分片的 **4.15x**（注：4 -> 8 线程两者均回升，系 4 vCPU 笔记本 KVM 环境下超线程隐藏部分访存停顿与宿主机频率爬升所致，后续独立复测 8 线程均稳定在 0.68M–0.70M vs 2.58M–2.70M）。
@@ -171,14 +174,14 @@ python3 bench/plot_day10.py
   - 对照 B（真实 `LRUCache` 分片）：无对齐 vs `alignas(64)` 的 `Shard { std::mutex; LRUCache; }`，每片 128 个热 Key，4 / 8 线程各 50 万次 `get()`。
 - **实测数据**：
 
-| 对照组 | 配置 | `sizeof` / `alignof` | 相邻元素共享 64B 行 | 4 线程 QPS (ops/s) | 8 线程 QPS (ops/s) |
-| :--- | :--- | :--- | :---: | ---: | ---: |
-| 纯净锁+计数器 | Unaligned | 48 B / 8 B | YES | 130,392,188 | 163,676,870 |
-| 纯净锁+计数器 | `alignas(64)` | 64 B / 64 B | NO | **298,599,895 (2.29x)** | **249,293,603 (1.52x)** |
-| 真实 `LRUCache` 分片 | Unaligned | 128 B / 8 B | YES | 42,251,160 | 54,137,673 |
-| 真实 `LRUCache` 分片 | `alignas(64)` | 128 B / 64 B | NO | 34,821,674 | 53,610,426 |
+| 对照组               | 配置          | `sizeof` / `alignof` | 相邻元素共享 64B 行 |      4 线程 QPS (ops/s) |      8 线程 QPS (ops/s) |
+| :------------------- | :------------ | :------------------- | :-----------------: | ----------------------: | ----------------------: |
+| 纯净锁+计数器        | Unaligned     | 48 B / 8 B           |         YES         |             130,392,188 |             163,676,870 |
+| 纯净锁+计数器        | `alignas(64)` | 64 B / 64 B          |         NO          | **298,599,895 (2.29x)** | **249,293,603 (1.52x)** |
+| 真实 `LRUCache` 分片 | Unaligned     | 128 B / 8 B          |         YES         |              42,251,160 |              54,137,673 |
+| 真实 `LRUCache` 分片 | `alignas(64)` | 128 B / 64 B         |         NO          |              34,821,674 |              53,610,426 |
 
-![False Sharing Micro-Kernel vs Real Shard](bench/results/day10_exp2_false_sharing.png)
+![False Sharing Micro-Kernel vs Real Shard](bench/results/sharded_lru_cache_bench/false_sharing.png)
 
 - **结论与对设计的影响**：
   - 逻辑锁竞争为 0 时，48B 无对齐槽位在 4 线程下因缓存行乒乓损失超一半吞吐，`alignas(64)` 带来 **2.29x** 提升（8 线程 1.52x）。
@@ -192,18 +195,18 @@ python3 bench/plot_day10.py
 - **实验方法**：固定 8 线程、100,000 Key、`4,000,000` 次总操作（80% `get` / 20% `set`），分别用 `/usr/bin/time -v` 与 `perf stat -e context-switches,cpu-migrations` 统计 1 分片与 32 分片。
 - **实测数据**：
 
-| 观测工具 | 指标（8 线程，4M ops） | 1-Shard（全局锁） | 32-Shard（分片锁） | 变化幅度 |
-| :--- | :--- | ---: | ---: | :--- |
-| `/usr/bin/time -v` | 耗时 / Total QPS | 5.862 s / 682,362 ops/s | 1.481 s / 2,701,406 ops/s | **3.96x 吞吐** |
-| `/usr/bin/time -v` | User CPU time | 6.63 s | 2.79 s | -2.38x |
-| `/usr/bin/time -v` | **System CPU time** | **7.36 s（占总 CPU 52.6%）** | **1.49 s（占总 CPU 34.8%）** | **-4.94x（-79.8%）** |
-| `/usr/bin/time -v` | **Voluntary context switches** | **901,583** | **66,664** | **-13.5x（-92.6%）** |
-| `/usr/bin/time -v` | Involuntary context switches | 228,717 | 25,209 | -9.1x（-89.0%） |
-| `perf stat` | 耗时 / Total QPS | 5.682 s / 703,955 ops/s | 1.551 s / 2,578,889 ops/s | **3.66x 吞吐** |
-| `perf stat` | **Total `context-switches`** | **1,039,498** | **78,770** | **-13.2x（-92.4%）** |
-| `perf stat` | `cpu-migrations` | 2,061 | 268 | -7.7x（-87.0%） |
+| 观测工具           | 指标（8 线程，4M ops）         |            1-Shard（全局锁） |           32-Shard（分片锁） | 变化幅度             |
+| :----------------- | :----------------------------- | ---------------------------: | ---------------------------: | :------------------- |
+| `/usr/bin/time -v` | 耗时 / Total QPS               |      5.862 s / 682,362 ops/s |    1.481 s / 2,701,406 ops/s | **3.96x 吞吐**       |
+| `/usr/bin/time -v` | User CPU time                  |                       6.63 s |                       2.79 s | -2.38x               |
+| `/usr/bin/time -v` | **System CPU time**            | **7.36 s（占总 CPU 52.6%）** | **1.49 s（占总 CPU 34.8%）** | **-4.94x（-79.8%）** |
+| `/usr/bin/time -v` | **Voluntary context switches** |                  **901,583** |                   **66,664** | **-13.5x（-92.6%）** |
+| `/usr/bin/time -v` | Involuntary context switches   |                      228,717 |                       25,209 | -9.1x（-89.0%）      |
+| `perf stat`        | 耗时 / Total QPS               |      5.682 s / 703,955 ops/s |    1.551 s / 2,578,889 ops/s | **3.66x 吞吐**       |
+| `perf stat`        | **Total `context-switches`**   |                **1,039,498** |                   **78,770** | **-13.2x（-92.4%）** |
+| `perf stat`        | `cpu-migrations`               |                        2,061 |                          268 | -7.7x（-87.0%）      |
 
-![Lock Contention & Kernel futex Overhead](bench/results/day10_exp3_lock_contention.png)
+![Lock Contention & Kernel futex Overhead](bench/results/sharded_lru_cache_bench/lock_contention.png)
 
 - **结论与对设计的影响**：
   - 1 分片下 400 万次纯内存操作触发超 **103 万次上下文切换**（自愿切换 90.1 万次，约每 4 次操作切换 1 次），内核态耗时（7.36 s）超过用户态（6.63 s）；32 分片将自愿切换削减 **92.6%（13.5x）**、内核态耗时削减 **4.94x**，使绝大多数加锁回到用户态快路径。
@@ -216,13 +219,13 @@ python3 bench/plot_day10.py
 - **实验方法**：固定 32 分片、8 线程、`4,000,000` 次 100% 命中 `get()`，按单条目 ~168.7 B 构造三档工作集：L2 档（2,000 keys，~0.3 MB）、L3 档（50,000 keys，~8.0 MB）、RAM 档（1,000,000 keys，~160.9 MB）。
 - **实测数据**：
 
-| 工作集档位 | Key 数量 | 估算内存占用 | 耗时 (s) | 总吞吐 QPS (ops/s) | 相对 L2 衰减 | 系统等效均值 (ns/op) | 单线程视角均值 (ns/op) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| L2 | 2,000 | 0.3 MB | 0.2491 | **16,058,885** | 1.00x | 62.3 | ~498.2 |
-| L3 | 50,000 | 8.0 MB | 0.8604 | **4,648,898** | **-3.45x** | 215.1 | ~1,720.8 |
-| RAM | 1,000,000 | 160.9 MB | 2.2079 | **1,811,700** | **-8.86x** | 552.0 | ~4,415.7 |
+| 工作集档位 |  Key 数量 | 估算内存占用 | 耗时 (s) | 总吞吐 QPS (ops/s) | 相对 L2 衰减 | 系统等效均值 (ns/op) | 单线程视角均值 (ns/op) |
+| :--------- | --------: | -----------: | -------: | -----------------: | -----------: | -------------------: | ---------------------: |
+| L2         |     2,000 |       0.3 MB |   0.2491 |     **16,058,885** |        1.00x |                 62.3 |                 ~498.2 |
+| L3         |    50,000 |       8.0 MB |   0.8604 |      **4,648,898** |   **-3.45x** |                215.1 |               ~1,720.8 |
+| RAM        | 1,000,000 |     160.9 MB |   2.2079 |      **1,811,700** |   **-8.86x** |                552.0 |               ~4,415.7 |
 
-![Working Set Size vs Cache Locality](bench/results/day10_exp4_cache_locality.png)
+![Working Set Size vs Cache Locality](bench/results/sharded_lru_cache_bench/cache_locality.png)
 
 - **结论与对设计的影响**：
   - 并发与锁配置完全相同的前提下，工作集从 L2（0.3 MB）扩至主存级（160.9 MB）导致吞吐由 **16.06M 降至 1.81M QPS（衰减 8.86 倍）**，证明离散堆节点指针跳转的内存墙是大容量阶段的核心瓶颈。
@@ -230,10 +233,71 @@ python3 bench/plot_day10.py
 
 ---
 
-### 异步双缓冲 AOF 持久化对比（`AsyncAofLogger`，Day 11 待补）
+### 异步双缓冲 AOF 持久化对比（`AsyncAofLogger`）
 
-- 单次 4KB `write()` vs `fsync()` 延迟对比
-- 同步 `FsyncPolicy::kAlways` vs 异步双缓冲 `FsyncPolicy::kEverySec` 写吞吐与 P99 延迟
+复现命令：
+
+```bash
+cmake --preset release && cmake --build --preset release --target async_aof_logger_bench -j$(nproc)
+./build/release/async_aof_logger_bench
+python3 bench/async_aof_logger_bench/plot_aof_bench.py
+```
+
+#### 同步 `fsync`（`kAlways`）vs 异步双缓冲（`kEverySec` / `kNo`）
+
+- **问题**：同步逐条落盘（`kAlways`）与独立后台线程双缓冲异步落盘（`kEverySec` / `kNo`）在写吞吐与前台 `append()` 延迟分位数上差距多大？
+- **假设**：`kAlways` 每次写入受限于毫秒级 `fsync()`，吞吐将停留在百级 ops/s；双缓冲 `kEverySec` / `kNo` 将前台热路径收敛为纯内存追加，吞吐可提升数个数量级且 P99 落入亚微秒级。
+- **实验方法**：在真实磁盘路径下写入固定 64 B RESP 风格写命令（含 4 B 长度头共 68 B/条），缓冲区交换阈值 64 KB；记录 `kAlways`（300 次）、`kEverySec`（200,000 次）与 `kNo`（200,000 次）的写吞吐与单次 `append()` 延迟分布。
+- **实测数据**：
+
+| 持久化策略                |  吞吐 (ops/s) | 带宽 (MB/s) | Avg (us) | P50 (us) | P99 (us) | P99.9 (us) |  Max (us) |
+| :------------------------ | ------------: | ----------: | -------: | -------: | -------: | ---------: | --------: |
+| `kAlways`（同步落盘）     |           202 |        0.01 | 4,960.16 | 4,768.95 | 7,648.79 |   8,975.26 | 15,790.25 |
+| `kEverySec`（异步双缓冲） | **7,516,469** |  **487.44** | **0.08** | **0.04** | **0.08** |   **2.99** |    571.12 |
+| `kNo`（异步不主动刷盘）   |     7,999,384 |      518.76 |     0.08 |     0.04 |     0.22 |       2.42 |    510.13 |
+
+![Synchronous fsync vs Async Double-Buffered AOF](bench/results/async_aof_logger_bench/policy_comparison.png)
+
+- **结论与对设计的影响**：
+  - 真实磁盘下 `kAlways` 吞吐仅 `202 ops/s`、P99 达 `7.65 ms`；启用异步双缓冲后，`kEverySec` 吞吐跃升至 **7.52M ops/s**（提升 **37,210x**），前台 P99 延迟由 `7.65 ms` 降至 **`0.08 us`**，与 `kNo` 处于同一数量级。
+  - 确立 V1 服务默认采用 **`FsyncPolicy::kEverySec` + 独立后台线程双缓冲**，并验证了后续在 `ShardedLRUCache::with_lock` 分片锁内调用 `aof.append()` 的延迟仅在数十纳秒级，不会拖垮多核并发吞吐。
+
+#### `write()` vs `fsync()` 系统调用本质开销
+
+- **问题**：单次 4 KB `::write()` 与单次 `::fsync()` 的真实耗时相差多少？该差距如何决定不同故障场景下的数据丢失边界？
+- **假设**：`write()` 仅将用户态字节拷贝至内核 Page Cache（微秒级），`fsync()` 需等待物理介质落盘确认（毫秒级），两者应相差 2–3 个数量级。
+- **实验方法**：对真实磁盘上的独立文件分别连续执行 2,000 次 4 KB `::write()`，以及 200 次「4 KB `::write()` 制造脏页后单独计时 `::fsync()`」，统计延迟分布。
+- **实测数据**：
+
+| 系统调用                      | 吞吐 (ops/s) |     Avg (us) |     P50 (us) | P99 (us) | P99.9 (us) |  Max (us) |
+| :---------------------------- | -----------: | -----------: | -----------: | -------: | ---------: | --------: |
+| `write(4KB)`（写 Page Cache） |       95,333 |    **10.45** |     **7.86** |    26.87 |     473.32 |    609.27 |
+| `fsync()`（物理落盘）         |          176 | **5,517.85** | **5,125.40** | 7,289.85 |   7,897.00 | 61,249.17 |
+
+![4KB write() vs fsync() Cost](bench/results/async_aof_logger_bench/write_vs_fsync.png)
+
+- **结论与对设计的影响**：
+  - `fsync()` 均值（`5.52 ms`）为 4 KB `write()`（`10.45 us`）的 **`528x`**（P50 达 **`652x`**），且存在 `61.25 ms` 的长尾抖动；同期在 `/tmp`（`tmpfs` 内存文件系统）上对照测得 `fsync()` 仅 `0.33 us`（内核 `noop_fsync` 空返回），说明评估持久化性能必须在真实落盘文件系统上进行。
+  - 从底层实证了故障丢失边界：`kill -9` 仅丢仍在用户态缓冲、未调用 `write()` 的数据（已进 Page Cache 不丢）；整机断电才会丢失已 `write()` 但尚未 `fsync()` 的数据（`kEverySec` 最多约 1 秒）。
+
+#### 缓冲区交换阈值曲线（4 KB / 64 KB / 1 MB）
+
+- **问题**：双缓冲交换阈值（`flush_threshold_`）取 `4 KB`、`64 KB`、`1 MB` 时，对前台写入吞吐与 P99 / P99.9 尾延迟有何影响？
+- **假设**：过小的阈值会导致前台频繁触发换缓冲与 `cv_.notify_one()`，抬高 P99 尾延迟；增大阈值可摊薄唤醒与 `write()` 次数，但过大的阈值会扩大 `kill -9` 时的未写盘数据窗口。
+- **实验方法**：固定 `FsyncPolicy::kEverySec`、200,000 条 64 B 记录（总计 ~13 MB），分别配置 `flush_threshold_` 为 `4 KB`、`64 KB`、`1 MB`，统计前台吞吐与尾延迟。
+- **实测数据**：
+
+| 缓冲区交换阈值 | 吞吐 (ops/s) | 带宽 (MB/s) | Avg (us) | P50 (us) | P99 (us) | P99.9 (us) | Max (us) |
+| :------------- | -----------: | ----------: | -------: | -------: | -------: | ---------: | -------: |
+| `4 KB`         |    6,533,368 |      423.69 |     0.12 |     0.03 |     0.61 |       6.73 | 2,694.73 |
+| `64 KB`        |    5,430,289 |      352.15 |     0.14 |     0.04 | **0.08** |   **1.64** | 1,374.61 |
+| `1 MB`         |    7,487,423 |      485.56 |     0.09 |     0.04 |     0.10 |       3.03 | 1,269.68 |
+
+![Flush Threshold vs Throughput & P99 Latency](bench/results/async_aof_logger_bench/batch_threshold.png)
+
+- **结论与对设计的影响**：
+  - `4 KB` 下每 ~60 条记录（1.67%）即触发一次换缓冲与条件变量唤醒，使 P99 恰好命中唤醒尖刺（`0.61 us`）、P99.9 达 `6.73 us`；
+  - `64 KB` 将触发频率压低至 ~0.10%（每 ~963 条一次），P99 降至 **`0.08 us`**（降 7.6x）、P99.9 降至 **`1.64 us`**（降 4.1x），且相比 `1 MB` 阈值把进程强杀时用户态未 `write()` 的最大缓冲上限控制在 64 KB 以内。综合权衡后以 **`64 KB`** 作为 `AsyncAofLogger` 默认阈值。
 
 ---
 

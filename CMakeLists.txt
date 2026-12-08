@@ -16,16 +16,20 @@ FetchContent_MakeAvailable(googletest)
 enable_testing()
 
 find_package(Threads REQUIRED)
-add_executable(sharded_lru_bench bench/sharded_lru_bench.cpp)
-target_include_directories(sharded_lru_bench PRIVATE include)
-target_link_libraries(sharded_lru_bench PRIVATE Threads::Threads)
-#target_link_libraries(sharded_lru_cache_test PRIVATE GTest::gtest_main Threads::Threads)
-
-#include(GoogleTest)
-#gtest_discover_tests(sharded_lru_cache_test)
-# add_executable(main main.cpp parse_set_command.cpp)
-# set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)
-
+include(GoogleTest)
 include_directories(include)
-# target_include_directories(main PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-# target_compile_options(main PRIVATE -Wall -Wextra)
+
+# --- Unit Test: AsyncAofLogger ---
+add_executable(async_aof_logger_test
+    tests/async_aof_logger_test.cpp
+)
+target_include_directories(async_aof_logger_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(async_aof_logger_test PRIVATE GTest::gtest_main Threads::Threads)
+gtest_discover_tests(async_aof_logger_test)
+
+# --- Benchmark: AsyncAofLogger ---
+add_executable(async_aof_logger_bench
+    bench/async_aof_logger_bench/async_aof_logger_bench.cpp
+)
+target_include_directories(async_aof_logger_bench PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(async_aof_logger_bench PRIVATE Threads::Threads)
