@@ -121,7 +121,11 @@ mini-kv-server/
 
 ---
 
-## 架构设计笔记（持续更新）
+## 架构设计笔记
 
-- **为什么 LRU 不能用 `std::shared_mutex` 读写锁**：`get()` 命中后必须调整双向链表顺序（`splice`）并在过期时惰性删除，本质仍是写操作，读写锁会退化为独占互斥锁。
-- **为什么采用 `SO_REUSEPORT` 多 Reactor 而非单 Reactor + 线程池**：*(待 Day 12 补充)*
+1. **为什么 LRU 不能用** `std::shared_mutex` **读写锁**
+   - `get()` 命中后必须调整双向链表顺序（`splice`）并在过期时惰性删除，**本质仍是写操作**，读写锁会退化为独占互斥锁。
+2. **为什么 mini-kv-server V1 选「SO_REUSEPORT 多 Reactor」而不是「单 Reactor + Worker 线程池」**
+   - **业务是纯内存极短操作，跨线程调度开销过大**：KV 缓存的 `GET/SET/DEL` 是几百纳秒级的纯内存操作。如果采用单 Reactor + 线程池，每条微秒级命令都要先封装成任务，然后加锁进入任务队列，然后通过条件变量唤醒 Worker，最终执行完再跨线程通知回写给 Reactor。这些锁竞争、线程唤醒和跨核 Cache 同步开销，往往比执行一次 LRU 操作本身还要高。线程池只适合**计算极重**或**存在慢阻塞 I/O**（如查磁盘数据库、重型加解密）的业务，不适合内存 KV。
+   - **单 Reactor 线程自身会先成为网络 I/O 瓶颈**：在内存 KV 场景中，真正的 CPU 消耗大头是 `epoll_wait`、`read/write` 系统调用与协议编解码。单 Reactor + 线程池把所有连接的网络 I/O 全压在 1 个线程上，CPU 的 1 个核跑满后，后面加再多 Worker 线程都无法提升吞吐。
+   - **连接归属清晰，天然保证 Pipeline 有序且零跨线程回写**：如果用单 Reactor + 线程池，同一连接开启 Pipeline 连续发来 `SET k 1` 和 `GET k`，被两个 Worker 并发执行时可能乱序，且多个 Worker 并发回写同一连接的输出缓冲区还必须加锁保序。采用 `SO_REUSEPORT` 多 Reactor 后，开 $N$ 个线程（通常与 CPU 核数相当），每个线程拥有独立的 `listen_fd`（开启 `SO_REUSEPORT` 由内核分发新连接）和独立的 `epoll` 循环：每条连接从 `accept` 到 `close` 终身只在一个线程内处理，单连接读写与 Pipeline 天然有序无锁，同时多条连接在多个核心上真正并行执行，可以完整发挥 32 分片锁 `ShardedLRUCache` 的多核扩展能力。
