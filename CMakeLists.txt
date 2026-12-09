@@ -19,17 +19,8 @@ find_package(Threads REQUIRED)
 include(GoogleTest)
 include_directories(include)
 
-# --- Unit Test: AsyncAofLogger ---
-add_executable(async_aof_logger_test
-    tests/async_aof_logger_test.cpp
-)
-target_include_directories(async_aof_logger_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(async_aof_logger_test PRIVATE GTest::gtest_main Threads::Threads)
-gtest_discover_tests(async_aof_logger_test)
+add_executable(resp_parser_test tests/resp_parser_test.cpp)
 
-# --- Benchmark: AsyncAofLogger ---
-add_executable(async_aof_logger_bench
-    bench/async_aof_logger_bench/async_aof_logger_bench.cpp
-)
-target_include_directories(async_aof_logger_bench PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(async_aof_logger_bench PRIVATE Threads::Threads)
+target_include_directories(resp_parser_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(resp_parser_test PRIVATE GTest::gtest_main Threads::Threads)
+gtest_discover_tests(resp_parser_test)
