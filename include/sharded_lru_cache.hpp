@@ -45,13 +45,13 @@ public:
     void set(std::string key, std::string value, std::optional<std::int64_t> expire_at_unix_ms = std::nullopt) {
         Shard& shard = get_shard(key);
         std::lock_guard<std::mutex> lock(shard.mtx);
-        shard.cache.set(key, value, expire_at_unix_ms);
+        shard.cache.set(std::move(key), std::move(value), expire_at_unix_ms);
     }
 
     void set_with_ttl_ms(std::string key, std::string value, std::int64_t ttl_ms) {
         Shard& shard = get_shard(key);
         std::lock_guard<std::mutex> lock(shard.mtx);
-        shard.cache.set_with_ttl_ms(key, value, ttl_ms);
+        shard.cache.set_with_ttl_ms(std::move(key), std::move(value), ttl_ms);
     }
 
     bool expire(std::string_view key, std::int64_t expire_at_unix_ms) {
