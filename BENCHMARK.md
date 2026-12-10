@@ -48,6 +48,10 @@
 
 | 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
 | :--- | :--- | :--- | :--- |
+| 5.1 | 单请求全链路堆分配剖析（`operator new`） | `PING`/`GET miss`/`GET SSO` 均 **0 次**；修复 `ShardedLRUCache::set` 漏 `std::move` 后 `SET new (32B)` 由 `6 次 (268 B)` 降至 **`4 次 (202 B)`**，`SET upd` 由 `4 次 (132 B)` 降至 **`2 次 (66 B)`** | 实测抓出隐蔽双倍拷贝 Bug；精确拆出 `96 B list + 40 B map` 容器节点分配，作为 V2 对象池 + `string_view::assign` 的直接数据依据 |
+
+| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
+| :--- | :--- | :--- | :--- |
 | Day 19 | `redis-benchmark` 梯度与 Pipeline | 待补（1/16/64/256 并发 × `-P 1`/`-P 16` × 1/2/4 线程） | — |
 
 | 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
@@ -355,6 +359,43 @@ python3 bench/epoll_echo_bench/bench_epoll_echo.py build/release/epoll_echo_serv
   - **小包路径（`1c 64B`）**：LT 以 `9,389 QPS`（P50 `30.44 us`）显著优于 ET（`3,321 QPS`，P50 `302.85 us`），原因是单条 64 B 请求在 4 KB 缓冲内可 1 次 `read()` 读完，ET 却必须额外执行第 2 次返回 `EAGAIN` 的 `read()` 系统调用。
   - **大包并发路径（`16c 64KB`）**：ET 吞吐达到 **`2,197 QPS / 137.34 MB/s`**，为 LT（`1,134 QPS / 70.90 MB/s`）的 **`1.94x`**，P99 延迟由 `27.27 ms` 降至 **`10.93 ms`（降幅 59.9%）**；LT 在该场景下的退化根源在于 4 KB 切片导致 16 条连接经历 16 轮交替 `epoll_wait` 唤醒与缓存局部性抖动。
   - **对未来 `EventLoop` / `Connection` 设计的指导**：KV 服务的绝大部分 RESP 请求为数十至数百字节的小包，实验证明 LT 的瓶颈并不在触发机制本身而在过小的 4 KB 单次读缓冲。因此后续网络层将采用工业界（Muduo / Redis）主流的 **LT + `readv` 搭配 64 KB 栈上临时缓冲区（`extraBuf`）** 方案——小包场景 1 次 `readv` 返回、省去 ET 每包必付的 `EAGAIN` 系统调用，大包场景单次 `readv` 即可吞下 64 KB+ 载荷，同时保留 LT 更高的状态机容错性。
+
+---
+
+### 协议解析与命令分发单请求堆分配剖析（`RespParser` + `CommandDispatcher`）
+
+复现命令：
+
+```bash
+cmake --preset release && cmake --build --preset release --target dispatcher_alloc_bench -j$(nproc)
+./build/release/dispatcher_alloc_bench
+```
+
+#### 单条 `SET` / `GET` 全链路 `operator new` 堆分配次数与字节归因
+
+- **问题**：在稳态下（复用 `args` 与预留容量的 `out_buf`，无哈希表 `rehash`），一条请求从原始 RESP 字节流进入 `RespParser::parse`、经 `CommandDispatcher::dispatch` 执行到响应编码完成，共触发几次堆分配？每一笔分配的准确字节来源是什么？
+- **假设**：复用 `args` 与 `out_buf` 后，解析与 RESP 响应编码阶段应为 0 次堆分配；`GET miss` 与 SSO 短值 `GET hit` 应为 0 次；长值 `GET hit` 应为 1 次（返回值 `std::optional<std::string>` 拷贝）；新插入 `SET` 应为 2 次（SSO 短键值：`list` 节点 + `unordered_map` 节点）或 4 次（长键值：再加 key/value 两次字符串分配）。
+- **实验方法**：在独立 `release` 二进制中全局替换 `operator new` / `operator delete`（加 `__attribute__((noinline))` 规避 GCC 15 `-O3` 不对称内联引发的 `-Wmismatched-new-delete` 误报），通过 `thread_local` 作用域计数器仅统计预热后单次请求窗口内的分配次数与请求字节数，覆盖 `PING`、未知命令、SSO 短键值（`12B + 12B`）与 Heap 长键值（`32B + 32B`）的 `SET` 新插/覆盖与 `GET` 命中/未命中。
+- **实测数据（含发现并修复 `ShardedLRUCache::set` 漏 `std::move` 前后对照）**：
+
+| 请求场景 | 修复前（次数 / 字节） | 修复后（次数 / 字节） | 修复后逐字节来源拆解 |
+| :--- | :---: | :---: | :--- |
+| `PING` | 0 / 0 B | **0 / 0 B** | 零拷贝解析 + 零分配命令比较 + 复用 `out_buf` |
+| `UNKNOWN (COMMAND DOCS)` | 0 / 0 B | **0 / 0 B** | 静态 `.rodata` 错误字面量直接 `append` |
+| `SET new (12B+12B, SSO)` | 2 / 136 B | **2 / 136 B** | **`96 B`（`std::list<Node>`）+ `40 B`（`unordered_map` 节点，含 8B 缓存哈希）** |
+| `SET upd (12B+12B, SSO)` | 0 / 0 B | **0 / 0 B** | 原地命中更新，SSO 零堆分配 |
+| `GET hit (12B+12B, SSO)` | 0 / 0 B | **0 / 0 B** | `string_view` 异构查找 + 返回短串走 SSO |
+| **`SET new (32B+32B, Heap)`** | **6 / 268 B** | **4 / 202 B** | `136 B`（两容器节点）+ **`2 × 33 B`**（`32B + '\0'` 的 key/value 堆分配） |
+| **`SET upd (32B+32B, Heap)`** | **4 / 132 B** | **2 / 66 B** | `deal_with_SET` 构造 `std::string(args[1])` 与 `std::string(args[2])`（`2 × 33 B`） |
+| `GET hit (32B+32B, Heap)` | 1 / 33 B | **1 / 33 B** | 返回 `std::optional<std::string>` 拷贝 32B value（`33 B`） |
+| `GET miss (31B key, Heap)` | 0 / 0 B | **0 / 0 B** | 端到端验证 C++17 `string_view` 异构查找在全链路上 0 临时 key 堆分配 |
+
+- **结论与对设计的影响**：
+  - **实测抓出隐蔽深拷贝 Bug**：初测发现 `SET new (32B+32B)` 为 6 次（268 B）、`SET upd` 为 4 次（132 B），均比理论值多出精确的 **`2 × 33 B = 66 B`**；顺藤摸瓜排查定位到 `ShardedLRUCache::set` 按值接收 `std::string` 后转发给 `LRUCache::set` 时遗漏了 `std::move`，补齐 `std::move` 后 `SET new` 降至 **4 次（202 B，-33%）**、`SET upd` 降至 **2 次（66 B，-50%）**。
+  - **确立 V2 热路径零/极低分配演进路线**：
+    1. **写路径进一步降分配**：若将 `ShardedLRUCache::set` / `LRUCache::set` 改为接收 `std::string_view`，覆盖已有 key 时对现有 `it->value.assign(val)` 原地复用容量，可将 `SET upd (32B)` 由 `2 次` 直接压降至 **0 次**；
+    2. **读路径消除返回值拷贝**：为 `ShardedLRUCache` 提供锁内回调编码接口（将命中的 `value` 视图直接 `append` 进 `out_buf`），可消除长值 `GET hit` 最后的 **1 次 `33 B`** 拷贝；
+    3. **容器节点分配（`96 B + 40 B = 136 B`）**：占新写入固定开销的一半以上，与实验 1.2（单条目 7.27x 内存放大）及实验 2.4（Cache Miss 衰减 8.86x）相互印证，是 V2 引入连续内存对象池 + 侵入式链表的直接量化依据。
 
 ---
 
