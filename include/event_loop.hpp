@@ -64,13 +64,16 @@ public:
     EventLoop(EventLoop&&) = delete;
     EventLoop& operator=(EventLoop&&) = delete;
 
+    std::size_t get_connection_count() const {
+        return accepted_count_;
+    }
+
     void stop() noexcept {
-        running_ = false;
+        stop_requested_.store(true, std::memory_order_release);
     }
 
     void run() {
-        running_ = true;
-        while(running_.load(std::memory_order_acquire)) {
+        while(!stop_requested_.load(std::memory_order_acquire)) {
             int num = ::epoll_wait(epfd_.get(), active_events_.data(), static_cast<int>(active_events_.size()), 500);
 
             if (num < 0) {
@@ -110,7 +113,7 @@ private:
     std::vector<std::string_view> args_;
     std::string reply_buf_;
     std::vector<epoll_event> active_events_;            // 活跃事件数组
-    std::atomic<bool> running_{false};                  // 运行标志
+    std::atomic<bool> stop_requested_{false};                  // 运行标志
     std::size_t accepted_count_{0};                     // 当前 Loop 已接入的连接数量
 
     FdGuard create_listen_socket() {
@@ -336,7 +339,7 @@ private:
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
             std::perror("read timerfd");
         }
-        
+
         auto now = std::chrono::steady_clock::now();
         std::vector<int> expired_fd{};
         if (cfg_.idle_timeout.count() > 0) {

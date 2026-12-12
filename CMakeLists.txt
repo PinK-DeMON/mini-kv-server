@@ -34,7 +34,6 @@ function(add_kv_test target_name source_file)
     gtest_discover_tests(${target_name})
 endfunction()
 
-# 按你仓库 tests/ 目录下实际存在的文件逐行列出（不存在的先注释掉）
 add_kv_test(fd_guard_test           tests/fd_guard_test.cpp)
 add_kv_test(lru_cache_test          tests/lru_cache_test.cpp)
 add_kv_test(sharded_lru_cache_test  tests/sharded_lru_cache_test.cpp)
