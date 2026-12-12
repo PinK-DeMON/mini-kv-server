@@ -12,6 +12,7 @@
 #include <utility>
 #include <functional>
 #include <atomic>
+#include <memory>
 
 #include "lru_cache.hpp"
 

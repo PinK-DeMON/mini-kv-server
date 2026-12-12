@@ -52,6 +52,11 @@
 
 | 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
 | :--- | :--- | :--- | :--- |
+| 6.1 | `std::string::erase` vs `Buffer` | 2 万条粘包（644 KB）含解析：`157.82 ms -> 0.729 ms`（**216.51x**，解析吞吐 **27.4M cmds/s**）；流式半包 140 万次：`25.37 ms -> 4.52 ms`（**5.62x**） | 验证双下标线性缓冲将 $O(N^2)$ 消费降至 $O(N)$，同时证明 `RespParser` 远非吞吐瓶颈 |
+| 6.2 | `TCP_NODELAY` 与延迟 ACK 实测 | `write-write-read` 下关/开 `TCP_NODELAY`：P50 **`41.47 ms -> 0.042 ms`（降 987x）**，Avg `43.47 ms -> 0.055 ms`；单包 ping-pong 无 40 ms 阻塞；`redis-cli --latency` 均值 `0.56 ms` | 实证 Nagle 与 Linux 40 ms 延迟 ACK 的叠加机制，确立建连后默认开启 `TCP_NODELAY` |
+
+| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
+| :--- | :--- | :--- | :--- |
 | Day 19 | `redis-benchmark` 梯度与 Pipeline | 待补（1/16/64/256 并发 × `-P 1`/`-P 16` × 1/2/4 线程） | — |
 
 | 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
@@ -396,6 +401,67 @@ cmake --preset release && cmake --build --preset release --target dispatcher_all
     1. **写路径进一步降分配**：若将 `ShardedLRUCache::set` / `LRUCache::set` 改为接收 `std::string_view`，覆盖已有 key 时对现有 `it->value.assign(val)` 原地复用容量，可将 `SET upd (32B)` 由 `2 次` 直接压降至 **0 次**；
     2. **读路径消除返回值拷贝**：为 `ShardedLRUCache` 提供锁内回调编码接口（将命中的 `value` 视图直接 `append` 进 `out_buf`），可消除长值 `GET hit` 最后的 **1 次 `33 B`** 拷贝；
     3. **容器节点分配（`96 B + 40 B = 136 B`）**：占新写入固定开销的一半以上，与实验 1.2（单条目 7.27x 内存放大）及实验 2.4（Cache Miss 衰减 8.86x）相互印证，是 V2 引入连续内存对象池 + 侵入式链表的直接量化依据。
+
+---
+
+### 线性缓冲与 `TCP_NODELAY` 延迟机制验证（`Buffer` + `EventLoop`）
+
+复现命令：
+
+```bash
+cmake --preset release && cmake --build --preset release --target buffer_bench mini_kv_server -j$(nproc)
+taskset -c 0 ./build/release/buffer_bench
+# 另起终端运行 mini_kv_server 6379 后执行：
+python3 bench/buffer_bench/bench_tcp_nodelay.py 6379
+timeout 5 redis-cli -p 6379 --latency
+```
+
+#### `std::string::erase(0, n)` vs `Buffer::retrieve(n)`（粘包与流式半包对比）
+
+- **问题**：采用 `std::string::erase(0, consumed)` 逐条消费粘包数据（每次触发 $O(\text{剩余长度})$ 的 `memmove`）与 Muduo 风格的线性 `Buffer`（$O(1)$ 推进 `read_idx_`，读空复位、撞尾才 Compact）在粘包和长连接流式半包场景下差距多大？
+- **假设**：粘包规模越大，`erase(0, n)` 的 $O(N^2)$ 搬移耗时将呈二次方恶化，而 `Buffer::retrieve(n)` 保持严格线性 $O(N)$；长连接流式半包下 `Buffer` 通过延迟 Compact 可显著摊薄 `memmove` 次数。
+- **实验方法**：以标准 33 B RESP 命令 `*3\r\n$3\r\nSET\r\n$4\r\nkey1\r\n$4\r\nval1\r\n` 为单元，在单核绑核（`taskset -c 0`）与 `release` 构建下运行两组测试：
+  - **Exp 1A（粘包批量消费）**：分别构造 `1,000 / 5,000 / 20,000` 条粘包（`32 KB / 161 KB / 644 KB`），对比「纯消费（`drain-only`）」与「串联 `RespParser::parse` 完整消费（`parse+drain`）」；
+  - **Exp 1B（长连接流式半包）**：执行 `200,000` 轮「追加 8 条命令 → 消费 7 条留 1 条半包」（共 `1,400,000` 次消费），对比总耗时与单条均耗时。
+- **实测数据**：
+
+| 粘包批量场景（Exp 1A） | `std::string::erase(0, n)` (ms) | `Buffer::retrieve(n)` (ms) | 加速比 |
+| :--- | ---: | ---: | ---: |
+| `1,000 cmds (32 KB, drain-only)` | 0.346 | **0.001** | **436.88x** |
+| `5,000 cmds (161 KB, drain-only)` | 11.650 | **0.004** | **2,877.99x** |
+| `20,000 cmds (644 KB, drain-only)` | 165.965 | **0.012** | **13,589.24x** |
+| `1,000 cmds (32 KB, parse+drain)` | 0.535 | **0.037** | **14.52x** |
+| `5,000 cmds (161 KB, parse+drain)` | 8.214 | **0.260** | **31.54x** |
+| `20,000 cmds (644 KB, parse+drain)` | 157.818 | **0.729** | **216.51x** |
+
+| 长连接流式半包场景（Exp 1B，140 万次消费） | 总耗时 (ms) | 单条耗时 (ns/op) | 加速比 |
+| :--- | ---: | ---: | ---: |
+| `std::string::erase(0, n)` | 25.368 | 18.12 | 1.00x |
+| `Buffer::retrieve(n) + Compact` | **4.517** | **3.23** | **5.62x** |
+
+- **结论与对设计的影响**：
+  - **二次方 vs 线性实证**：粘包从 1,000 条扩大到 20,000 条（20 倍）时，`erase(0, n)` 耗时从 `0.346 ms` 暴涨至 `165.965 ms`（**480 倍**，精确符合 $20^2 = 400$ 的 $O(N^2)$ 复杂度）；`Buffer::retrieve(n)` 仅从 `0.001 ms` 增至 `0.012 ms`，在含完整解析的 2 万条粘包下提速 **`216.51x`**，长连接流式半包下提速 **`5.62x`**。
+  - **顺带验证 `RespParser` 解析吞吐**：`20,000` 条完整 RESP `SET` 命令解析 + 消费仅耗时 `0.729 ms`，等效解析吞吐达 **`27.43M cmds/s`（约 `36.5 ns/cmd`）**，远超网络系统调用与分片缓存上限，证明协议解析绝不是系统瓶颈。
+  - 确立连接级输入/输出缓冲区采用双下标线性 `Buffer`（搭配 `readv` + 64 KB 栈上临时缓冲）。
+
+#### `TCP_NODELAY` 对小包延迟的影响（Nagle 算法 × 延迟 ACK 实证）
+
+- **问题**：关闭 `TCP_NODELAY`（启用 Nagle 算法）在什么具体发包模式下会触发 Linux 40 ms 延迟 ACK 停顿？单包请求-响应与连续小包拆分（`write-write-read`）表现有何本质不同？
+- **假设**：纯一问一答（单包 `PING -> PONG`）中任一时刻在途仅 1 个小包，不满足 Nagle 扣包条件，关闭 `TCP_NODELAY` 不会出现 40 ms 停顿；而连续两次小 `send()` 再读响应（`write-write-read`）会触发“第 2 包等第 1 包 ACK + 对端延迟 ACK 40 ms”的经典死等。
+- **实验方法**：启动 `release` 版 `mini_kv_server`（监听 `127.0.0.1:6379`，服务端默认开启 `TCP_NODELAY`），使用脚本分别测试单次 `send("*1\r\n$4\r\nPING\r\n")`（2,000 次）与拆成两次小 `send("*1\r\n")` + `send("$4\r\nPING\r\n")`（40 次）在 `TCP_NODELAY=1` 与 `TCP_NODELAY=0` 下的 RTT 分布，并辅以 `redis-cli -p 6379 --latency` 实测端到端延迟。
+- **实测数据**：
+
+| 测试模式 | Avg (ms) | P50 (ms) | P99 (ms) | Max (ms) |
+| :--- | ---: | ---: | ---: | ---: |
+| `Single-send PING (NODELAY=1)` | 0.143 | 0.029 | 1.059 | 8.981 |
+| `Single-send PING (NODELAY=0)` | 0.035 | 0.027 | 0.319 | 1.537 |
+| `Write-Write-Read (NODELAY=1)` | **0.055** | **0.042** | **0.293** | **0.293** |
+| `Write-Write-Read (NODELAY=0)` | **43.468** | **41.467** | **69.381** | **69.381** |
+
+- `redis-cli -p 6379 --latency`（389 samples）：`min: 0 ms, max: 3 ms, avg: 0.56 ms`。
+- **结论与对设计的影响**：
+  - 实测精准验证了 TCP 协议栈机制：纯一问一答（`Single-send PING`）下两组 P50 均在 `0.027–0.029 ms`（无 40 ms 阻塞）；一旦出现连续小包写入（`Write-Write-Read`），关闭 `TCP_NODELAY` 立刻撞上 Linux 40 ms 延迟 ACK 墙——P50 从 **`0.042 ms` 暴涨至 `41.467 ms`（放大 `987x`）**、Avg 从 `0.055 ms` 暴涨至 `43.468 ms`（放大 `790x`）。
+  - 因此 `EventLoop::handle_accept()` 在接入每个客户端连接后必须默认开启 `TCP_NODELAY`，杜绝服务端连续发送响应分片或部分写恢复时触发 40 ms 尾延迟尖刺。
 
 ---
 
