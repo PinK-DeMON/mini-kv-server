@@ -15,15 +15,15 @@ class CommandDispatcher {
 public:
     explicit CommandDispatcher(ShardedLRUCache& cache) : cache_(cache) {}
 
-    void dispatch(const std::vector<std::string_view>& result, std::string& out_buf) {
-        if (result.size() == 0) return;
-        if      (cmp(result[0], "SET"))         deal_with_SET       (result, out_buf);
-        else if (cmp(result[0], "GET"))         deal_with_GET       (result, out_buf);
-        else if (cmp(result[0], "DEL"))         deal_with_DEL       (result, out_buf);
-        else if (cmp(result[0], "PING"))        deal_with_PING      (result, out_buf);
-        else if (cmp(result[0], "EXPIRE"))      deal_with_EXPIRE    (result, out_buf);
-        else if (cmp(result[0], "PEXPIREAT"))   deal_with_PEXPIREAT (result, out_buf);
-        else if (cmp(result[0], "TTL"))         deal_with_TTL       (result, out_buf);
+    void dispatch(const std::vector<std::string_view>& parse_result, std::string& out_buf) {
+        if (parse_result.size() == 0) return;
+        if      (cmp(parse_result[0], "SET"))         deal_with_SET       (parse_result, out_buf);
+        else if (cmp(parse_result[0], "GET"))         deal_with_GET       (parse_result, out_buf);
+        else if (cmp(parse_result[0], "DEL"))         deal_with_DEL       (parse_result, out_buf);
+        else if (cmp(parse_result[0], "PING"))        deal_with_PING      (parse_result, out_buf);
+        else if (cmp(parse_result[0], "EXPIRE"))      deal_with_EXPIRE    (parse_result, out_buf);
+        else if (cmp(parse_result[0], "PEXPIREAT"))   deal_with_PEXPIREAT (parse_result, out_buf);
+        else if (cmp(parse_result[0], "TTL"))         deal_with_TTL       (parse_result, out_buf);
         else                                    deal_with_UNKNOWN   (out_buf);
     }
 private:
