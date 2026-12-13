@@ -12,7 +12,7 @@
 | 虚拟化环境 | KVM 全虚拟化（Linux 虚拟机） |
 | 操作系统与内核 | Ubuntu Linux，内核 `7.0.0-44-generic` |
 | 编译器 | `g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0` |
-| 构建配置 | CMake `release` preset（`-O2`/`-O3`，关闭 ASan / TSan） |
+| 构建配置 | CMake `release` preset（`-O2`，关闭 ASan / TSan） |
 | 隔离与采样说明 | 单线程微基准通过 `taskset -c 0` 绑核运行；内存 `VmRSS` 实验按独立进程运行，避免 glibc `ptmalloc2` 缓存块干扰 |
 | 性能观测工具 | 已设 `kernel.perf_event_paranoid=-1`；KVM 未透传硬件 PMU，`cache-references`/`cache-misses` 为 `<not supported>`；内核软件事件 `context-switches`、`cpu-migrations`、`/usr/bin/time -v` 及 `strace -c` 可用 |
 | 持久化存储说明 | AOF 磁盘实验运行于真实磁盘文件系统（`build/` 目录），规避 `/tmp` 挂载 `tmpfs` 内存盘导致 `fsync()` 走 `noop_fsync`（实测仅 `0.33 us`）的失真；底层仍为 KVM 虚拟磁盘，延迟受宿主机刷盘策略影响 |
@@ -27,40 +27,22 @@
 | 1.2 | 单条目真实内存开销 | `15B+15B (SSO)`：168.71 B（5.62x）；`16B+16B (Heap)`：**232.71 B（7.27x）**，差值精确 **64.00 B** | 量化节点级 `malloc` 与 SSO 跨越代价，作为 V2 对象池 + 侵入式链表的数据依据 |
 | 1.3 | `rehash` 尾延迟 | 100 万次 `set`：P99.9 `153.04 us -> 6.57 us`（降 23.3x），Max `157.43 ms -> 0.91 ms`（降 173x） | 构造期 `cache_.reserve(capacity)` 消除百毫秒级 `rehash` 阻塞尖刺 |
 | 1.4 | `steady_clock::now()` 开销 | `steady_clock::now()` 32.56 ns vs `get()` 654.78 ns（占比 **4.97%**） | vDSO 时钟占比低，V1 无需定时缓存时钟；优化重心应放在内存局部性 |
-
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
 | 2.1 | 分片锁多线程扩展 | 8 线程（80% `get` / 20% `set`）：1 分片 0.67M vs 32 分片 **2.78M QPS（4.15x）** | 放弃全局锁与读写锁，V1 采用 32 分片局部近似 LRU 换取多核吞吐 |
 | 2.2 | 伪共享与 64B 对齐 | 纯净锁计数（4T）：无对齐 130.4M vs `alignas(64)` **298.6M ops/s（2.29x）**；真实分片 `sizeof` 同为 128 B | `Shard` 保留 `alignas(64)`（当前零内存增量），防御后续新增可写字段引发伪共享 |
 | 2.3 | 锁竞争与 `futex` 切换 | 8 线程 400 万 ops：自愿切换 `901.6k -> 66.7k`（**-92.6%**），内核态耗时 `7.36 s -> 1.49 s`（**-4.94x**） | 验证全局锁 `futex` 陷入内核的代价；约束 `with_lock` 临界区仅执行纯内存操作 |
 | 2.4 | 工作集与 Cache 局部性 | 32 分片 8 线程纯 `get`：L2 16.06M -> L3 4.65M（-3.45x）-> RAM **1.81M QPS（-8.86x）** | 量化离散堆节点指针跳转的内存墙瓶颈，确立 V2 连续内存布局演进方向 |
-
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
 | 3.1 | 同步 vs 异步双缓冲 AOF | `kAlways` 202 ops/s（P99 `7.65 ms`）vs `kEverySec` **7.52M ops/s（P99 `0.08 us`）** | 双缓冲将毫秒级磁盘刷盘剥离出前台热路径，吞吐提升 **3.72 万倍** |
 | 3.2 | `write()` vs `fsync()` 本质开销 | 4 KB `write()` 均值 `10.45 us`（P50 `7.86 us`）vs `fsync()` 均值 **`5.52 ms`（528x）** | 量化 Page Cache 写入与物理落盘的近 3 个数量级鸿沟，明确 `kill -9` 与断电丢失边界 |
 | 3.3 | AOF 批量阈值曲线 | 阈值 `4 KB -> 64 KB -> 1 MB`：P99 `0.61 us -> 0.08 us -> 0.10 us`，P99.9 `6.73 -> 1.64 us` | 选定 **64 KB** 为默认交换阈值，兼顾低尾延迟、系统调用摊薄与崩溃丢失上限 |
-
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
 | 4.1 | `epoll` LT vs ET 系统调用次数 | `10 × 64 KB`：`epoll_wait` 从 `164` 降至 **`9`（-94.5% / 18.2x）**，总调用 `501 -> 353`（-29.5%） | 量化 ET 循环抽干对 `epoll_wait` 唤醒次数的摊薄效果及额外 `EAGAIN` 探底代价 |
-| 4.2 | `epoll` LT vs ET 吞吐与延迟 | `1c 64B` LT 占优（9.39k vs 3.32k）；`16c 64KB` ET 达 **`1.94x` 吞吐**、P99 降 **`59.9%`** | 确立 Day 15 网络层采用 **LT + 64 KB `readv` 栈上临时缓冲**，兼得小包零多余 `EAGAIN` 与大包单次吞完 |
-
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
+| 4.2 | `epoll` LT vs ET 吞吐与延迟 | `1c 64B` LT 占优（9.39k vs 3.32k）；`16c 64KB` ET 达 **`1.94x` 吞吐**、P99 降 **`59.9%`** | 确立网络层采用 **LT + 64 KB `readv` 栈上临时缓冲**，兼得小包零多余 `EAGAIN` 与大包单次吞完 |
 | 5.1 | 单请求全链路堆分配剖析（`operator new`） | `PING`/`GET miss`/`GET SSO` 均 **0 次**；修复 `ShardedLRUCache::set` 漏 `std::move` 后 `SET new (32B)` 由 `6 次 (268 B)` 降至 **`4 次 (202 B)`**，`SET upd` 由 `4 次 (132 B)` 降至 **`2 次 (66 B)`** | 实测抓出隐蔽双倍拷贝 Bug；精确拆出 `96 B list + 40 B map` 容器节点分配，作为 V2 对象池 + `string_view::assign` 的直接数据依据 |
-
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
 | 6.1 | `std::string::erase` vs `Buffer` | 2 万条粘包（644 KB）含解析：`157.82 ms -> 0.729 ms`（**216.51x**，解析吞吐 **27.4M cmds/s**）；流式半包 140 万次：`25.37 ms -> 4.52 ms`（**5.62x**） | 验证双下标线性缓冲将 $O(N^2)$ 消费降至 $O(N)$，同时证明 `RespParser` 远非吞吐瓶颈 |
 | 6.2 | `TCP_NODELAY` 与延迟 ACK 实测 | `write-write-read` 下关/开 `TCP_NODELAY`：P50 **`41.47 ms -> 0.042 ms`（降 987x）**，Avg `43.47 ms -> 0.055 ms`；单包 ping-pong 无 40 ms 阻塞；`redis-cli --latency` 均值 `0.56 ms` | 实证 Nagle 与 Linux 40 ms 延迟 ACK 的叠加机制，确立建连后默认开启 `TCP_NODELAY` |
-
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
+| 7.1 | `SO_REUSEPORT` 连接分布均匀度 | 4 线程 `-c 64`（共 65 连接）：`12 / 13 / 24 / 16`（最大/最小 **2.00x**，偏离均值 **+47.7%**）；8 线程 129 连接：`13 ~ 21`（**1.62x**） | 实证内核四元组哈希静态分流的负载倾斜缺陷，作为 V2 演进主从 Reactor 的直接数据依据 |
+| 7.2 | 线程数 vs CPU 核数（`perf stat`） | 4 vCPU 同机单线程压测端（`-P 16`）：1T 达 **558.7k QPS**（`604` 切换、`27` 迁移）；增至 8T 跌至 `270.6k/328.4k QPS`，切换 **10,048（16.6x）**、迁移 **2,167（80.3x）** | 量化超核线程数引发的调度迁移与跨核缓存抖动代价；印证 Day 19 必须用多线程压测端 + `taskset` 绑核隔离 |
+| 8.1 | AOF 进分片锁的端到端代价 | 1T `-P 16` 纯 `SET`：AOF OFF **738.0k QPS** vs AOF ON (`everysec`) **412.4k QPS**（`-44.1%`，`+1.07 us/op`，P99 `5.79 ms`）；4T：`306.7k -> 269.9k QPS`（`-12.0%`，P99 `5.43 ms`） | 量化锁内追加 AOF 的真实用户态与后台协同开销，无 `fsync` 级尖刺；确立 V2 按分片/线程独立日志缓冲方向 |
 | Day 19 | `redis-benchmark` 梯度与 Pipeline | 待补（1/16/64/256 并发 × `-P 1`/`-P 16` × 1/2/4 线程） | — |
-
-| 编号 | 实验主题 | 核心实测数据 | 关键结论与对设计的影响 |
-| :--- | :--- | :--- | :--- |
 | Day 20 | `perf stat` 与 CPU 火焰图 | 待补（IPC、Cache Miss 率、热点占比归因） | — |
 
 ---
@@ -72,11 +54,11 @@
 复现命令：
 
 ```bash
-cmake --preset release && cmake --build --preset release --target lru_deep_dive_bench -j$(nproc)
+cmake --preset release && cmake --build --preset release --target lru_bench -j$(nproc)
 taskset -c 0 ./build/release/lru_bench core
 taskset -c 0 ./build/release/lru_bench mem15
 taskset -c 0 ./build/release/lru_bench mem16
-taskset -c 0 ./build/release/lrue_bench rehash
+taskset -c 0 ./build/release/lru_bench rehash
 python3 bench/lru_bench/plot_day8.py
 ```
 
@@ -462,6 +444,96 @@ timeout 5 redis-cli -p 6379 --latency
 - **结论与对设计的影响**：
   - 实测精准验证了 TCP 协议栈机制：纯一问一答（`Single-send PING`）下两组 P50 均在 `0.027–0.029 ms`（无 40 ms 阻塞）；一旦出现连续小包写入（`Write-Write-Read`），关闭 `TCP_NODELAY` 立刻撞上 Linux 40 ms 延迟 ACK 墙——P50 从 **`0.042 ms` 暴涨至 `41.467 ms`（放大 `987x`）**、Avg 从 `0.055 ms` 暴涨至 `43.468 ms`（放大 `790x`）。
   - 因此 `EventLoop::handle_accept()` 在接入每个客户端连接后必须默认开启 `TCP_NODELAY`，杜绝服务端连续发送响应分片或部分写恢复时触发 40 ms 尾延迟尖刺。
+
+---
+
+### `SO_REUSEPORT` 多 Reactor 连接分布与线程扩展分析（`mini_kv_server`）
+
+复现命令：
+
+```bash
+cmake --preset release && cmake --build --preset release --target mini_kv_server -j$(nproc)
+# 实验 7.1（连接分布）
+./build/release/mini_kv_server --port 6379 --threads 4
+# 另开终端：redis-benchmark -p 6379 -c 64 -n 100000 -t get -q
+
+# 实验 7.2（线程数 vs 4 vCPU 核数，N = 1 / 2 / 4 / 8）
+perf stat -e context-switches,cpu-migrations ./build/release/mini_kv_server --port 6379 --threads <N>
+# 另开终端：redis-benchmark -p 6379 -c 64 -n 200000 -P 16 -r 10000 -t set,get -q
+```
+
+#### `SO_REUSEPORT` 内核四元组哈希连接分布均匀度
+
+- **问题**：采用 `SO_REUSEPORT` 由内核直接向 $N$ 个 `EventLoop` 线程分发新连接时，各线程实际分摊的连接数是否均匀？在中小并发连接数下倾斜程度有多大？
+- **假设**：内核 `SO_REUSEPORT` 按连接四元组哈希随机映射，不感知各线程当前实际负载，在几十到百余连接规模下会出现明显的统计方差（最大/最小连接数差距可达 1.5x–2.0x）。
+- **实验方法**：分别启动 `--threads 4` 与 `--threads 8` 的 `mini_kv_server`，使用 `redis-benchmark -c 64` 压测完成后发送 `SIGINT` 优雅停机，统计并输出每个 Reactor 线程累计接入的 `accepted_count_`（含 1 条 `CONFIG GET` 启动探测连接）。
+- **实测数据**：
+
+| 服务端线程数 | 压测命令 | 总接入连接数 | 各线程连接分布 | 最小 / 最大 | 最大倾斜比（Max / Min） |
+| :---: | :--- | :---: | :--- | :---: | :---: |
+| 4 | `-c 64 -t get` | 65 | `12 / 13 / 24 / 16` | `12` / `24` | **2.00x**（最重超均值 +47.7%） |
+| 2 | `-c 64 -t set,get` | 129 | `56 / 73` | `56` / `73` | 1.30x |
+| 4 | `-c 64 -t set,get` | 129 | `31 / 34 / 32 / 32` | `31` / `34` | 1.10x |
+| 8 | `-c 64 -t set,get` | 129 | `15 / 15 / 14 / 14 / 20 / 13 / 21 / 17` | `13` / `21` | **1.62x** |
+
+- **结论与对设计的影响**：
+  - 样本数较小时（4 线程 65 连接），单线程连接数出现 **2.00x 倾斜**（Thread 2 接入 24 条 vs Thread 0 仅 12 条）；8 线程 129 连接下同样存在 **1.62x 倾斜**（13 vs 21）。即便总连接数变大后统计方差收敛，内核哈希仍无法感知单条连接的真实 QPS 热度，也无法动态迁移热点长连接。
+  - 这为面试 Q9 提供了直接实测证据：V1 用 `SO_REUSEPORT` 以极低实现复杂度换取零 `accept` 锁竞争与免跨线程回写，V2 则计划演进为主从 Reactor（MainReactor 统一接收 + 按活跃连接数/负载做应用层均衡分发）。
+
+#### 线程数 vs CPU 核数（`--threads 1 / 2 / 4 / 8` + `perf stat`）
+
+- **问题**：在 4 vCPU 虚拟机环境下，将服务端 Reactor 线程数从 `1` 增至 `2 / 4 / 8`（直至 2 倍核数），吞吐量、P50 延迟与内核上下文切换/跨核迁移指标如何变化？
+- **假设**：线程数超过 4 vCPU 后无法获得额外物理算力，上下文切换与跨核迁移应急剧上升并拉低吞吐；同时若压测端 `redis-benchmark` 为默认单线程且与服务端共享同机 4 vCPU，过早增加服务端线程可能因客户端瓶颈与跨核缓存行抖动反而出现负扩展。
+- **实验方法**：同机 4 vCPU 下用 `perf stat -e context-switches,cpu-migrations` 包裹 `release` 版 `mini_kv_server`（`--threads` 取 `1 / 2 / 4 / 8`），另开终端以默认单线程 `redis-benchmark -p 6379 -c 64 -n 200000 -P 16 -r 10000 -t set,get -q` 执行固定 40 万次请求，记录吞吐、P50 延迟及 `perf stat` 系统开销。
+- **实测数据**：
+
+| `--threads` | SET QPS (ops/s) | SET P50 (ms) | GET QPS (ops/s) | GET P50 (ms) | `context-switches` | `cpu-migrations` | User CPU (s) | Sys CPU (s) |
+| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1** | **546,448** | **1.199** | **558,659** | **1.087** | **604** | **27** | 0.281 | **0.371** |
+| 2 | 409,836 | 1.319 | 396,825 | 1.311 | 3,992（6.6x） | 55（2.0x） | 0.366 | 0.515 |
+| 4（= 核数） | 311,526 | 1.687 | 328,947 | 1.607 | 6,743（11.2x） | 986（36.5x） | 0.401 | 0.588 |
+| 8（2× 核数） | 270,636 | 1.951 | 328,407 | 1.679 | **10,048（16.6x）** | **2,167（80.3x）** | 0.409 | **0.677** |
+
+- **结论与对设计的影响**：
+  - **单核已达 55.87 万 QPS**：`--threads 1` 时，服务端 1 个线程 + 压测端 1 个线程各自独占物理核，无跨核分片锁缓存行迁移（`context-switches` 仅 604、`cpu-migrations` 仅 27），40 万次请求总 CPU 仅 `0.652 s`，吞吐达 **`546k`（SET）/ `558k`（GET）QPS**——直观印证了为何 Redis 长期坚持单线程执行纯内存命令（面试 Q12）。
+  - **为何增加线程在本组同机单客户端下反而吞吐下降**：① 默认单线程 `redis-benchmark` 自身发包速率先逼近上限，且与服务端共享仅有的 4 个 vCPU；② 服务端线程增至 2 / 4 / 8 后，完成完全相同的 40 万次请求，`context-switches` 暴涨 **16.6x**、`cpu-migrations` 暴涨 **80.3x**、内核态 `sys` 耗时增加 **+82.6%**（`0.371 s -> 0.677 s`），跨核共享 1 万热键分片锁的 MESI 缓存行同步与核间抢占直接吞噬了吞吐。
+  - **压测方法论结论**：在 Day 19 正式端到端梯度压测中，必须启用 `redis-benchmark --threads` 多线程压测端、配合 `taskset` 将压测端与服务端物理绑核隔离，并在高并发无 Pipeline / 多客户端饱和场景下验证多 Reactor 的真实多核收益；同时服务端默认线程数不应超过可用 CPU 物理核数。
+
+---
+
+### AOF 进分片锁的端到端代价（`mini_kv_server`）
+
+复现命令：
+
+```bash
+cmake --preset release && cmake --build --preset release --target mini_kv_server -j$(nproc)
+# 对照组 A（不开 AOF，分别测 --threads 1 与 --threads 4）
+./build/release/mini_kv_server --port 6379 --threads <1|4>
+# 对照组 B（开启异步双缓冲 AOF everysec，在 ShardedLRUCache::with_lock 内追加）
+rm -f ./build/aof_cost.aof
+./build/release/mini_kv_server --port 6379 --threads <1|4> --aof ./build/aof_cost.aof --fsync everysec
+# 另开终端统一压测：
+redis-benchmark -p 6379 -c 64 -n 200000 -P 16 -r 10000 -t set
+```
+
+#### AOF OFF vs AOF ON（`with_lock` 锁内追加，`everysec`）
+
+- **问题**：为保证多 Reactor 并发写同一 Key 时“内存生效顺序与 AOF 日志顺序严格一致”，将 `AsyncAofLogger::append()` 放入 `ShardedLRUCache::with_lock` 临界区内执行，在端到端全链路纯写（`SET` + Pipeline `-P 16`）下究竟会带来多少吞吐衰减与尾延迟代价？
+- **假设**：锁内仅执行纯内存 `memcpy` 写入用户态双缓冲，不触发阻塞磁盘 I/O，因此不会出现毫秒级 `fsync()` 尾延迟毛刺；但热路径新增 RESP2 日志序列化、`aof.mtx_` 获取/释放以及后台线程持续 `write()`/`fsync()` 的 CPU 消耗，在单核高吞吐极限下会导致明显吞吐回落。
+- **实验方法**：在同机 4 vCPU（`ext4` 真实磁盘）下，对 `release` 版 `mini_kv_server` 分别取 `--threads 1` 与 `--threads 4`，对比关闭 AOF 与开启 `--aof ./build/aof_cost.aof --fsync everysec` 时执行 200,000 次 `SET`（`-c 64 -P 16 -r 10000`）的 QPS 及完整延迟分位数。
+- **实测数据**：
+
+| 配置 | SET 吞吐 (QPS) | 相对 AOF OFF | 单请求摊销耗时 | Avg (ms) | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) |
+| :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1T + AOF OFF` | **738,007.38** | 基准 | `1.36 us` | 1.076 | 0.743 | 2.823 | 4.167 | 8.167 |
+| `1T + AOF ON (everysec)` | **412,371.12** | **-44.1%** | `2.43 us` (`+1.07 us`) | 2.323 | 2.095 | 4.375 | **5.791** | **9.159** |
+| `4T + AOF OFF` | **306,748.47** | 基准 | `3.26 us` | 1.823 | 1.775 | 3.015 | 3.775 | 27.663 |
+| `4T + AOF ON (everysec)` | **269,905.53** | **-12.0%** | `3.71 us` (`+0.45 us`) | 2.105 | 2.039 | 3.639 | **5.431** | **11.327** |
+
+- **结论与对设计的影响**：
+  - **单核高吞吐下锁内追加净成本约 `1.07 us/op`**：单线程纯内存 `SET` 在 `-P 16` 下高达 `738k QPS`（`1.36 us/op`），开启 AOF 后降至 `412k QPS`（`2.43 us/op`，-44.1%）。该 `+1.07 us` 增量来自三部分纯用户态与后台协同开销：① 每次写请求额外序列化约 40 B 的 RESP2 日志帧；② 锁内获取全局 `aof.mtx_` 与拷贝进双缓冲（含 4 字节长度头）；③ 后台刷盘线程以约 `18 MB/s` 持续执行 `write()` 与周期性 `fsync()` 对同机 CPU 的竞争。
+  - **异步双缓冲成功隔离了磁盘 `fsync` 尖刺**：对比 Day 11 实测的单次磁盘 `fsync()`（`5.52 ms`，同步 `kAlways` 仅 `202 ops/s`），开启双缓冲异步 AOF 后全链路仍维持 **41.2 万 QPS（1T）/ 27.0 万 QPS（4T）**，且 `P99` 稳定在 `5.43–5.79 ms`、`Max` 仅 `9.16–11.33 ms`，未出现阻塞型尾延迟尖刺。
+  - **4 线程降幅更小（-12.0%）及 V2 演进方向**：4 线程下由于 RESP2 序列化被多核分摊，单请求净增耗时仅 `+0.45 us`；但在更高核数与多客户端饱和写入场景下，所有 32 个分片在持锁期间共享同一把全局 `aof.mtx_` 会逐步成为串行化瓶颈。V2 演进方向为按分片（或按 Reactor 线程）维护独立无锁/分段日志缓冲，配合单调递增 LSN 归并落盘或 Group Commit。
 
 ---
 
