@@ -4,3 +4,6 @@ build/
 *.a
 .vscode/
 *.csv
+.aof
+core
+core.*
