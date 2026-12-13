@@ -10,10 +10,11 @@
 #include <optional>
 
 #include "sharded_lru_cache.hpp"
+#include "async_aof_logger.hpp"
 
 class CommandDispatcher {
 public:
-    explicit CommandDispatcher(ShardedLRUCache& cache) : cache_(cache) {}
+    explicit CommandDispatcher(ShardedLRUCache& cache, AsyncAofLogger* aof = nullptr) : cache_(cache), aof_(aof) {}
 
     void dispatch(const std::vector<std::string_view>& parse_result, std::string& out_buf) {
         if (parse_result.size() == 0) return;
@@ -24,10 +25,12 @@ public:
         else if (cmp(parse_result[0], "EXPIRE"))      deal_with_EXPIRE    (parse_result, out_buf);
         else if (cmp(parse_result[0], "PEXPIREAT"))   deal_with_PEXPIREAT (parse_result, out_buf);
         else if (cmp(parse_result[0], "TTL"))         deal_with_TTL       (parse_result, out_buf);
-        else                                    deal_with_UNKNOWN   (out_buf);
+        else                                          deal_with_UNKNOWN   (out_buf);
     }
 private:
     ShardedLRUCache& cache_;
+    AsyncAofLogger* aof_ = nullptr;
+    std::string aof_buf_;
 
     bool cmp(const std::string_view src, const std::string_view& target) {
         if (src.size() != target.size()) {
@@ -61,6 +64,8 @@ private:
         }
     }
 
+    // 解析时间参数（EX / PX / PXAT / EXPIRE / PEXPIREAT）
+    // 解析成功则返回对应的时间参数，失败时返回 std::nullopt 并将错误信息写入 out_buf
     std::optional<std::int64_t> parse_time(const std::string_view str, std::string& out_buf) {
         std::int64_t val = 0;
         auto [ptr, ec] = std::from_chars(str.data(), str.data() + str.size(), val);
@@ -83,6 +88,7 @@ private:
     }
 
     void deal_with_SET(const std::vector<std::string_view>& args, std::string& out_buf) {
+        // 过滤不合法的参数数量
         if (args.size() < 3) {
             out_buf.append("-ERR wrong number of arguments\r\n");
             return;
@@ -93,10 +99,12 @@ private:
             return;
         }
 
+        std::optional<std::int64_t> expire_at = std::nullopt;
+        // 命令参数数量合法且包含过期时间
         if (args.size() == 5) {
             auto time = std::chrono::system_clock::now().time_since_epoch();
             auto now = std::chrono::duration_cast<std::chrono::milliseconds>(time).count();
-
+            // 相对时间戳，单位秒
             if (cmp(args[3], "EX")) {
                 auto val = parse_time(args[4], out_buf);
                 if (val == std::nullopt) return;
@@ -104,34 +112,71 @@ private:
                     out_buf.append("-ERR invalid expire time\r\n");
                     return;
                 }
-                cache_.set_with_ttl_ms(std::string(args[1]), std::string(args[2]), *val * 1000);
-                out_buf.append("+OK\r\n");
-            } else if (cmp(args[3], "PX")) {
+                // cache_.set_with_ttl_ms(std::string(args[1]), std::string(args[2]), *val * 1000);
+                expire_at = now + *val * 1000;
+            }
+            // 相对时间戳，单位毫秒
+            else if (cmp(args[3], "PX")) {
                 auto val = parse_time(args[4], out_buf);
                 if (val == std::nullopt) return;
                 if (*val <= 0 || *val > INT64_MAX - now) {
                     out_buf.append("-ERR invalid expire time\r\n");
                     return;
                 }
-                cache_.set_with_ttl_ms(std::string(args[1]), std::string(args[2]), *val);
-                out_buf.append("+OK\r\n");
-            } else if (cmp(args[3], "PXAT")) {
+                // cache_.set_with_ttl_ms(std::string(args[1]), std::string(args[2]), *val);
+                expire_at = now + *val;
+            }
+            // 绝对时间戳，单位毫秒
+            else if (cmp(args[3], "PXAT")) {
                 auto val = parse_time(args[4], out_buf);
                 if (val == std::nullopt) return;
                 if (*val <= 0) {
                     out_buf.append("-ERR invalid expire time\r\n");
                     return;
                 }
-                cache_.set(std::string(args[1]), std::string(args[2]), *val);
-                out_buf.append("+OK\r\n");
+                // cache_.set(std::string(args[1]), std::string(args[2]), *val);
+                expire_at = *val;
             } else {
                 out_buf.append("-ERR syntax error\r\n");
                 return;
             }
-        } else {
-            cache_.set(std::string(args[1]), std::string(args[2]));
-            out_buf.append("+OK\r\n");
+        } 
+
+        // 未开启持久化
+        if (aof_ == nullptr) {
+            cache_.set(std::string(args[1]), std::string(args[2]), expire_at);
         }
+        // 已开启持久化
+        else {
+            // 不存在过期时间参数 -> 永不过期
+            if (!expire_at.has_value()) {
+                aof_buf_.clear();
+                aof_buf_.append("*3\r\n$3\r\nSET\r\n"); // SET
+                append_str(args[1], aof_buf_);          // key
+                append_str(args[2], aof_buf_);          // value
+            }
+            // 存在时间参数
+            else {
+                aof_buf_.clear();
+                aof_buf_.append("*5\r\n$3\r\nSET\r\n"); // SET
+                append_str(args[1], aof_buf_);          // key
+                append_str(args[2], aof_buf_);          // value
+                append_str("PXAT", aof_buf_);           // PXAT
+                char buf[32];
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), *expire_at);
+                if (ec == std::errc{}) {
+                    append_str(std::string_view(buf, static_cast<std::size_t>(ptr - buf)), aof_buf_);
+                }                                       // time(absolute, ms)
+            }
+            auto key = std::string(args[1]);
+            auto val = std::string(args[2]);
+            // 持锁状态下执行 set 并写入 aof 文件
+            cache_.with_lock(args[1], [&](LRUCache& shard) {
+                shard.set(std::move(key), std::move(val), expire_at);
+                aof_->append(aof_buf_);
+            });
+        }
+        out_buf.append("+OK\r\n");
     }
 
     void deal_with_GET(const std::vector<std::string_view>& args, std::string& out_buf) {
@@ -148,14 +193,34 @@ private:
     }
 
     void deal_with_DEL(const std::vector<std::string_view>& args, std::string& out_buf) {
+        // 非法参数数量
         if (args.size() < 2) {
             out_buf.append("-ERR wrong number of arguments\r\n");
             return;
         }
+
         int count = 0;
-        for (auto str = args.begin() + 1; str != args.end(); ++str) {
-            if (cache_.del(*str)) count++;
+        if (aof_ == nullptr) {
+            for (auto str = args.begin() + 1; str != args.end(); ++str) {
+                if (cache_.del(*str)) count++;
+            }            
+        } else {
+            for (auto str = args.begin() + 1; str != args.end(); ++str) {
+                // 先拼接删除命令，然后在持锁状态下判断是否需要写入 AOF
+                aof_buf_.clear();
+                aof_buf_.append("*2\r\n$3\r\nDEL\r\n");
+                append_str(*str, aof_buf_);
+
+                cache_.with_lock(*str, [&](LRUCache& shard) {
+                    if (shard.del(*str)) {
+                        count++;
+                        aof_->append(aof_buf_);
+                    }
+                });
+            }
         }
+
+        // 转换并输出最终删除的数量
         char buf[32];
         auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), count);
         if (ec == std::errc{}) {
@@ -175,23 +240,41 @@ private:
         auto now = std::chrono::duration_cast<std::chrono::milliseconds>(time).count();
         auto val = parse_time(args[2], out_buf);
         if (val == std::nullopt) return;
-        if (*val <= 0) {
-            if (cache_.expire(args[1], 0)) {
+
+        if (*val > 0 && (*val > INT64_MAX / 1000 || *val * 1000 > INT64_MAX - now)) {
+            out_buf.append("-ERR invalid expire time\r\n");
+            return;
+        }
+
+        std::int64_t expire_at = (*val > 0 ? now + *val * 1000 : 0);
+
+        if (aof_ == nullptr) {
+            if (cache_.expire(args[1], expire_at)) {
                 out_buf.append(":1\r\n");
                 return;
             }
             out_buf.append(":0\r\n");
-            return;
+        } else {
+            // 预先写入格式化命令
+            aof_buf_.clear();
+            char buf[32];
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), expire_at);
+            aof_buf_.append("*3\r\n$9\r\nPEXPIREAT\r\n");   // PEXPIREAT
+            append_str(args[1], aof_buf_);                  // key
+            if (ec == std::errc{}) {                        // time
+                append_str(std::string_view(buf, static_cast<std::size_t>(ptr - buf)), aof_buf_);   
+            }
+            
+            bool ok = false;
+            cache_.with_lock(args[1], [&](LRUCache& shard) {
+                if (shard.expire(args[1], expire_at)) {
+                    ok = true;
+                    aof_->append(aof_buf_);
+                }
+            });
+
+            out_buf.append(ok ? ":1\r\n" : ":0\r\n");
         }
-        if (*val > INT64_MAX / 1000 || *val * 1000 > INT64_MAX - now) {
-            out_buf.append("-ERR invalid expire time\r\n");
-            return;
-        }
-        if (cache_.expire(args[1], now + *val * 1000)) {
-            out_buf.append(":1\r\n");
-            return;
-        }
-        out_buf.append(":0\r\n");
     }
 
     void deal_with_PEXPIREAT(const std::vector<std::string_view>& args, std::string& out_buf) {
@@ -200,13 +283,36 @@ private:
             return;
         }
 
-        auto val = parse_time(args[2], out_buf);
-        if (val == std::nullopt) return;
-        if (cache_.expire(args[1], *val)) {
-            out_buf.append(":1\r\n");
-            return;
+        auto expire_at = parse_time(args[2], out_buf);
+        if (expire_at == std::nullopt) return;
+
+        if (aof_ == nullptr) {
+            if (cache_.expire(args[1], *expire_at)) {
+                out_buf.append(":1\r\n");
+                return;
+            }
+            out_buf.append(":0\r\n");
+        } else {
+            // 预先写入格式化命令
+            aof_buf_.clear();
+            char buf[32];
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), *expire_at);
+            aof_buf_.append("*3\r\n$9\r\nPEXPIREAT\r\n");   // PEXPIREAT
+            append_str(args[1], aof_buf_);                  // key
+            if (ec == std::errc{}) {                        // time
+                append_str(std::string_view(buf, static_cast<std::size_t>(ptr - buf)), aof_buf_);   
+            }
+            
+            bool ok = false;
+            cache_.with_lock(args[1], [&](LRUCache& shard) {
+                if (shard.expire(args[1], *expire_at)) {
+                    ok = true;
+                    aof_->append(aof_buf_);
+                }
+            });
+
+            out_buf.append(ok ? ":1\r\n" : ":0\r\n");
         }
-        out_buf.append(":0\r\n");
     }
 
     void deal_with_TTL(const std::vector<std::string_view>& args, std::string& out_buf) {

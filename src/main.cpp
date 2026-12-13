@@ -8,8 +8,12 @@
 #include <vector>
 #include <thread>
 #include <atomic>
+#include <string_view>
 
 #include "event_loop.hpp"
+#include "resp_parser.hpp"
+#include "command_dispatcher.hpp"
+#include "async_aof_logger.hpp"
 #include "sharded_lru_cache.hpp"
 
 namespace {
@@ -41,6 +45,8 @@ int main(int argc, char* argv[]) {
     try {
         EventLoopConfig cfg{};
         int threads_num = 1;
+        std::string aof_path{};
+        FsyncPolicy fsync_policy = FsyncPolicy::kEverySec;
 
         // 解析参数
         for (int i = 1; i < argc; i += 2) {
@@ -66,6 +72,25 @@ int main(int argc, char* argv[]) {
                     return 1;
                 }
                 cfg.idle_timeout = std::chrono::seconds(raw_timeout);                
+            } else if (arg == "--aof") {
+                std::string_view path(argv[i + 1]);
+                if (path == "") {
+                    std::cerr << "path string is empty\n";
+                    return 1;
+                }
+                aof_path = path;
+            } else if (arg == "--fsync") {
+                std::string_view policy(argv[i + 1]);
+                if (policy == "always") {
+                    fsync_policy = FsyncPolicy::kAlways;
+                } else if (policy == "everysec") {
+                    fsync_policy = FsyncPolicy::kEverySec;
+                } else if (policy == "no") {
+                    fsync_policy = FsyncPolicy::kNo;
+                } else {
+                    std::cerr << "invalid fsync policy\n";
+                    return 1;
+                }
             } else {
                 std::cerr << "Invalid argument\n";
                 return 1;
@@ -76,14 +101,44 @@ int main(int argc, char* argv[]) {
         constexpr std::size_t kShards = 32;
         ShardedLRUCache cache(kCapacity, kShards);
 
-        std::vector<std::thread> threads{};
-        threads.reserve(threads_num);
+        std::unique_ptr<AsyncAofLogger> aof;
+        if (!aof_path.empty()) {
+            aof = std::make_unique<AsyncAofLogger>(aof_path, fsync_policy);
+            CommandDispatcher disp(cache);
+            std::vector<std::string_view> args;
+            std::string dummy_reply;
+            args.reserve(8);
+            
+            std::size_t recover_count = 0;
+            std::size_t recover_res = aof->recover([&](std::string_view data) {
+                dummy_reply.clear();
+                auto pr = RespParser::parse(data, args);
+                if (pr.status == ParseStatus::Success && pr.consumed == data.size()) {
+                    disp.dispatch(args, dummy_reply);
+                    args.clear();
+                    if (!dummy_reply.empty() && dummy_reply[0] == '-') return;
+                    recover_count++;
+                }
+            });
 
-        std::vector<std::unique_ptr<EventLoop>> loop_ptrs{};
-        for (int i = 0; i < threads_num; ++i) {
-            loop_ptrs.emplace_back(std::make_unique<EventLoop>(cache, cfg));
+            if (recover_count != recover_res) {
+                std::cerr << "Failed to replay records from AOF\n";
+                return 1;
+            }
+
+            std::cout << "Successfully replayed " << recover_count << " records from AOF.\n";
         }
 
+        // 构造指定数量的 eventloop 并用 unique_ptr 指向它们（因为 eventloop 禁止移动、拷贝构造）
+        std::vector<std::unique_ptr<EventLoop>> loop_ptrs{};
+        for (int i = 0; i < threads_num; ++i) {
+            loop_ptrs.emplace_back(std::make_unique<EventLoop>(cache, cfg, aof.get()));
+        }
+
+        
+        std::vector<std::thread> threads{};
+        threads.reserve(threads_num);
+        // 启动指定数量的线程运行 eventloop
         for (int i = 0; i < threads_num; ++i) {
             EventLoop* ptr = loop_ptrs[i].get();
             threads.emplace_back(std::thread([ptr]() {
@@ -91,20 +146,27 @@ int main(int argc, char* argv[]) {
             }));
         }
 
+        // 主线程每 100 ms 检查一次有没有遇到停止信号
         while (!g_stop_requested.load(std::memory_order_relaxed)) {
-            ::std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
+        // 检测到停止信号
         std::vector<std::size_t> accept_counts{};
+        // 关闭 eventloop
         for (int i = 0; i < threads_num; ++i) {
             loop_ptrs[i]->stop();
         }
+        // 等待线程停止
         for (int i = 0; i < threads_num; ++i) {
             threads[i].join();
         }
+        // 统计各线程接受的连接数量
         for (int i = 0; i < threads_num; ++i) {
             accept_counts.push_back(loop_ptrs[i]->get_connection_count());
         }
+        // 关闭日志记录器
+        if (aof != nullptr) aof->stop();
 
         for (int i = 0; i < threads_num; ++i) {
             std::cout << "Thread " << i << " accepted " << accept_counts[i] << " connections.\n";

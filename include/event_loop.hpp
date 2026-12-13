@@ -36,7 +36,12 @@ struct EventLoopConfig {
 
 class EventLoop {
 public:
-    explicit EventLoop(ShardedLRUCache& cache, EventLoopConfig cfg = {}) : cache_(cache), cfg_(cfg), dispatcher_(cache), active_events_(1024) {
+    explicit EventLoop(ShardedLRUCache& cache, EventLoopConfig cfg = {}, AsyncAofLogger* aof = nullptr) 
+        : cache_(cache), 
+          cfg_(cfg), 
+          dispatcher_(cache, aof), 
+          active_events_(1024) {
+
         listen_fd_ = create_listen_socket();
 
         FdGuard epfd(::epoll_create1(EPOLL_CLOEXEC));

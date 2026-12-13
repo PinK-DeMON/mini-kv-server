@@ -11,6 +11,8 @@
 #include <mutex>
 #include <thread>
 #include <memory>
+#include <cstring>
+#include <iostream>
 #include <optional>
 #include <limits>
 #include <stdexcept>
@@ -136,6 +138,7 @@ public:
                     count_bytes += 4;
                     if (num <= size - count_bytes) { // successfully parses the data
                         buf.resize(num);
+                        // 保证读取指定数量（前缀码 num）的字节到 buf 里面
                         if (!read_exact_at(buf.data(), num, count_bytes)) {
                             count_bytes -= 4;
                             truncate_and_sync_AOF();
