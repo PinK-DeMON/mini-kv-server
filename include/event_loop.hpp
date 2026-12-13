@@ -87,9 +87,6 @@ public:
                 break;
             }
             if (num == 0) continue;
-            if (static_cast<std::size_t>(num) == active_events_.size() && static_cast<std::size_t>(num) < 65536) {
-                active_events_.resize(active_events_.size() * 2);
-            }
 
             for (int i = 0; i < num; ++i) {
                 int fd = active_events_[i].data.fd;
@@ -97,10 +94,20 @@ public:
                 else if (fd == timer_fd_.get()) handle_timer();
                 else {
                     auto ev = active_events_[i].events;
-                    if (ev == EPOLLERR || ev == EPOLLHUP) close_connection(fd);
-                    else if (ev & EPOLLIN) handle_read(fd);
-                    else if (ev & EPOLLOUT) handle_write(fd);
+                    if ((ev & EPOLLERR) || ((ev & EPOLLHUP) && !(ev & EPOLLIN))) {
+                        close_connection(fd);
+                        continue;
+                    }
+                    bool alive = true;
+                    if (ev & EPOLLIN) {
+                        alive = handle_read(fd);
+                    }
+                    if (alive && (ev & EPOLLOUT)) handle_write(fd);
                 }
+            }
+
+            if (static_cast<std::size_t>(num) == active_events_.size() && static_cast<std::size_t>(num) < 65536) {
+                active_events_.resize(active_events_.size() * 2);
             }
         }
     }
@@ -218,14 +225,14 @@ private:
                 }
             }
             
-            char ip[INET_ADDRSTRLEN]{};
-            ::inet_ntop(AF_INET, &client_addr.sin_addr, ip, sizeof(ip));
-            std::uint16_t client_port = ::ntohs(client_addr.sin_port);
-            std::cout << "Client connected: " 
-                    << ip 
-                    << ":" 
-                    << client_port
-                    << " (fd=" << raw_fd << ")\n";
+            // char ip[INET_ADDRSTRLEN]{};
+            // ::inet_ntop(AF_INET, &client_addr.sin_addr, ip, sizeof(ip));
+            // std::uint16_t client_port = ::ntohs(client_addr.sin_port);
+            // std::cout << "Client connected: " 
+            //         << ip 
+            //         << ":" 
+            //         << client_port
+            //         << " (fd=" << raw_fd << ")\n";
 
             struct epoll_event ev{};
             ev.events = EPOLLIN;
