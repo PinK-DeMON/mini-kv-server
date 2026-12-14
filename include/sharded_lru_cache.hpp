@@ -14,6 +14,7 @@
 #include <atomic>
 #include <memory>
 #include <algorithm>
+#include <type_traits>
 
 #include "lru_cache.hpp"
 
@@ -100,6 +101,11 @@ public:
 
     template <typename Func>
     decltype(auto) with_lock(std::string_view key, Func&& fn) {
+        // 禁止回调函数返回引用
+        using Ret = std::invoke_result_t<Func, LRUCache&>;
+        static_assert(!std::is_reference_v<Ret>,
+                    "with_lock callback must not return a reference");
+
         Shard& shard = get_shard(key);
         std::lock_guard<std::mutex> lock(shard.mtx);
         return std::forward<Func>(fn)(shard.cache);
