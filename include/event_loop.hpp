@@ -268,6 +268,7 @@ private:
         conn.touch(std::chrono::steady_clock::now());
         reply_buf_.clear();
 
+        constexpr std::size_t kMaxReplyBytes = 4 * 1024 * 1024;
         while (true) {
             // 解析缓冲区内容，结果存入 std::vector<<std::string_view>> args_ 中
             auto parse_result = RespParser::parse(conn.read_buf().readable_view(), args_);
@@ -279,6 +280,13 @@ private:
             }
             // 成功解析
             dispatcher_.dispatch(args_, reply_buf_);
+            // 关闭超大缓冲恶意连接
+            if (conn.write_buf().readable_bytes() + reply_buf_.size() > kMaxReplyBytes) {
+                std::string().swap(reply_buf_);
+                reply_buf_.reserve(4096);
+                close_connection(fd);
+                return false;
+            }
             args_.clear();
             conn.read_buf().retrieve(parse_result.consumed);
         }
