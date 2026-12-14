@@ -145,9 +145,14 @@ private:
         // 未开启持久化
         if (aof_ == nullptr) {
             cache_.set(std::string(args[1]), std::string(args[2]), expire_at);
+            out_buf.append("+OK\r\n");
         }
         // 已开启持久化
         else {
+            if (aof_->has_error()) {
+                out_buf.append("-ERR AOF background write error\r\n");
+                return;
+            }
             // 不存在过期时间参数 -> 永不过期
             if (!expire_at.has_value()) {
                 aof_buf_.clear();
@@ -171,12 +176,18 @@ private:
             auto key = std::string(args[1]);
             auto val = std::string(args[2]);
             // 持锁状态下执行 set 并写入 aof 文件
-            cache_.with_lock(args[1], [&](LRUCache& shard) {
-                shard.set(std::move(key), std::move(val), expire_at);
-                aof_->append(aof_buf_);
+            bool no_error = cache_.with_lock(args[1], [&](LRUCache& shard) {
+                if (aof_->has_error()) return false;
+                // WAL 预写日志，日志成功写入再执行实际的 set 操作
+                if (aof_->append(aof_buf_)) {
+                    shard.set(std::move(key), std::move(val), expire_at);
+                    return true;
+                }
+                return false;
             });
+
+            out_buf.append(no_error ? "+OK\r\n" : "-ERR AOF background write error\r\n");
         }
-        out_buf.append("+OK\r\n");
     }
 
     void deal_with_GET(const std::vector<std::string_view>& args, std::string& out_buf) {
@@ -205,18 +216,31 @@ private:
                 if (cache_.del(*str)) count++;
             }            
         } else {
+            if (aof_->has_error()) {
+                out_buf.append("-ERR AOF background write error\r\n");
+                return;
+            }
             for (auto str = args.begin() + 1; str != args.end(); ++str) {
                 // 先拼接删除命令，然后在持锁状态下判断是否需要写入 AOF
                 aof_buf_.clear();
                 aof_buf_.append("*2\r\n$3\r\nDEL\r\n");
                 append_str(*str, aof_buf_);
 
-                cache_.with_lock(*str, [&](LRUCache& shard) {
-                    if (shard.del(*str)) {
+                bool no_error = cache_.with_lock(*str, [&](LRUCache& shard) {
+                    if (aof_->has_error()) return false;
+                    if (shard.ttl(*str) == -2) return true;
+                    if (aof_->append(aof_buf_)) {
+                        shard.del(*str);
                         count++;
-                        aof_->append(aof_buf_);
+                        return true;
                     }
+                    return false;
                 });
+
+                if (!no_error) {
+                    out_buf.append("-ERR AOF background write error\r\n");
+                    return;
+                }
             }
         }
 
@@ -255,6 +279,10 @@ private:
             }
             out_buf.append(":0\r\n");
         } else {
+            if (aof_->has_error()) {
+                out_buf.append("-ERR AOF background write error\r\n");
+                return;
+            }
             // 预先写入格式化命令
             aof_buf_.clear();
             char buf[32];
@@ -266,12 +294,21 @@ private:
             }
             
             bool ok = false;
-            cache_.with_lock(args[1], [&](LRUCache& shard) {
-                if (shard.expire(args[1], expire_at)) {
+            bool no_error = cache_.with_lock(args[1], [&](LRUCache& shard) {
+                if (aof_->has_error()) return false;
+                if (shard.ttl(args[1]) == -2) return true;
+                if (aof_->append(aof_buf_)) {
+                    shard.expire(args[1], expire_at);
                     ok = true;
-                    aof_->append(aof_buf_);
+                    return true;
                 }
+                return false;
             });
+
+            if (!no_error) {
+                out_buf.append("-ERR AOF background write error\r\n");
+                return;
+            }
 
             out_buf.append(ok ? ":1\r\n" : ":0\r\n");
         }
@@ -293,6 +330,10 @@ private:
             }
             out_buf.append(":0\r\n");
         } else {
+            if (aof_->has_error()) {
+                out_buf.append("-ERR AOF background write error\r\n");
+                return;
+            }
             // 预先写入格式化命令
             aof_buf_.clear();
             char buf[32];
@@ -304,12 +345,21 @@ private:
             }
             
             bool ok = false;
-            cache_.with_lock(args[1], [&](LRUCache& shard) {
-                if (shard.expire(args[1], *expire_at)) {
+            bool no_error = cache_.with_lock(args[1], [&](LRUCache& shard) {
+                if (aof_->has_error()) return false;
+                if (shard.ttl(args[1]) == -2) return true;
+                if (aof_->append(aof_buf_)) {
+                    shard.expire(args[1], *expire_at);
                     ok = true;
-                    aof_->append(aof_buf_);
+                    return true;
                 }
+                return false;
             });
+
+            if (!no_error) {
+                out_buf.append("-ERR AOF background write error\r\n");
+                return;
+            }
 
             out_buf.append(ok ? ":1\r\n" : ":0\r\n");
         }

@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <condition_variable>
 #include <sys/stat.h>
+#include <exception>
 #include <array>
 #include <chrono>
 
@@ -64,9 +65,13 @@ public:
     AsyncAofLogger(AsyncAofLogger&&) = delete;
     AsyncAofLogger& operator=(AsyncAofLogger&&) = delete;
 
-    void append(std::string_view data) {
+    bool has_error() const noexcept {
+        return failed_.load(std::memory_order_acquire);
+    }
+
+    bool append(std::string_view data) {
         if (data.empty()) {
-            return;
+            return true;
         }
         if (data.size() > std::numeric_limits<std::uint32_t>::max()) {
             throw std::invalid_argument("Data is too large!");
@@ -77,8 +82,8 @@ public:
         std::memcpy(len_char.data(), &len, sizeof(len));
 
         std::lock_guard<std::mutex> lock(mtx_);
-        if (stopped_) {
-            return;
+        if (stopped_ || failed_.load(std::memory_order_relaxed)) {
+            return false;
         }
 
         current_buffer_.insert(current_buffer_.end(), len_char.begin(), len_char.end());
@@ -90,10 +95,13 @@ public:
                 fsync_fd();
             } catch (...) {
                 current_buffer_.clear();
-                throw;
+                stopped_ = true;
+                bg_error_ = std::current_exception();
+                failed_.store(true, std::memory_order_release);
+                return false;
             }
             current_buffer_.clear();
-            return;
+            return true;
         }
 
         if (current_buffer_.size() >= flush_threshold_) {
@@ -106,6 +114,7 @@ public:
             }
             cv_.notify_one();
         }
+        return true;
     }
 
     // Replay all valid records from the AOF file and truncate incomplete tail on partial write.
@@ -189,6 +198,10 @@ public:
         if (bg_thread_.joinable()) {
             bg_thread_.join();
         }
+
+        if (bg_error_ != nullptr) {
+            std::rethrow_exception(bg_error_);
+        }
     }
 
     // Destructor never throws; ensures graceful drain and thread join.
@@ -208,6 +221,7 @@ private:
     const std::size_t flush_threshold_;			// 强制刷盘的缓冲区阈值
     std::chrono::milliseconds flush_interval_;	// 刷盘间隔时间
     bool stopped_ = false;						// 停机标志位
+    std::atomic<bool> failed_{false};           // AOF 失败标记
     FdGuard fd_;								// 用 RAII 托管文件描述符
     std::mutex mtx_;							// 全局互斥锁
     std::condition_variable cv_;				// 条件变量，用于唤醒后台子线程
@@ -215,6 +229,7 @@ private:
     std::vector<char> next_buffer_;				// 双缓冲其二
     std::vector<std::vector<char>> buffers_;	// 存储将要写回硬盘的缓冲区
     std::thread bg_thread_;						// 后台刷盘线程，将缓冲区内容写回硬盘
+    std::exception_ptr bg_error_;               // 刷盘异常指针
 
     // Stateless pread loop that handles EINTR and short reads without changing fd offset.
     bool read_exact_at(char* buf, std::size_t size, std::uint64_t offset) const {
@@ -329,8 +344,18 @@ private:
             }
         } catch(const std::exception& e) {
             std::cerr << "[AsyncAofLogger] Exception: " << e.what() << " occurs while flushing.\n";
+            std::lock_guard<std::mutex> lock(mtx_);
+            current_buffer_.clear();
+            stopped_ = true;
+            bg_error_ = std::current_exception();
+            failed_.store(true, std::memory_order_release);
         } catch(...) {
             std::cerr << "[AsyncAofLogger] Unknown error occurs while flushing.\n";
+            std::lock_guard<std::mutex> lock(mtx_);
+            current_buffer_.clear();
+            stopped_ = true;
+            bg_error_ = std::current_exception();
+            failed_.store(true, std::memory_order_release);
         }
     }
 };
