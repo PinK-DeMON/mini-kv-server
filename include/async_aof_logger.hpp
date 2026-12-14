@@ -189,18 +189,25 @@ public:
 
     // Idempotently stop the background flusher and drain all buffered records to disk.
     void stop() {
-        std::unique_lock<std::mutex> lock(mtx_);
-        if (stopped_) return;
-        stopped_ = true;
-        lock.unlock();
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            stopped_ = true;
+        }
+        
         cv_.notify_all();
 
         if (bg_thread_.joinable()) {
             bg_thread_.join();
         }
 
-        if (bg_error_ != nullptr) {
-            std::rethrow_exception(bg_error_);
+        std::exception_ptr error;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            error = bg_error_;
+        }
+
+        if (error != nullptr) {
+            std::rethrow_exception(error);
         }
     }
 
