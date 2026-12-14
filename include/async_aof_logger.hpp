@@ -18,6 +18,8 @@
 #include <stdexcept>
 #include <condition_variable>
 #include <sys/stat.h>
+#include <array>
+#include <chrono>
 
 #include "fd_guard.hpp"
 
